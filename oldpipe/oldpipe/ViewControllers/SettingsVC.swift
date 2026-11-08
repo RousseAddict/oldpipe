@@ -8,7 +8,7 @@ import UIKit
 //   Home          Shorts on Home
 //   Backup        Export, Import
 //   Storage       cache size + Reset Cache, Reset All
-//   Diagnostics   Debug Log, Player Stats, Crash Log, App Folder
+//   Diagnostics   Debug Log, Player Stats, HD as MP4 (experiment), Crash Log, App Folder
 //
 // It used to be one form ~2000 pt tall (five or six screens on a 4S) that built the export
 // JSON and scanned the thumbnail cache on every open, even to change a caption size. Now only
@@ -430,6 +430,12 @@ class SettingsVC: UIViewController, UIGestureRecognizerDelegate, UIAlertViewDele
                      isOn: AppSettings.playerStats,
                      action: #selector(statsSwitchChanged(_:)),
                      at: &y, screenWidth: w, width: width, pad: pad)
+
+        addSwitchRow(subtitle: "Experiment: plays a downloaded 480p-1080p video as one MP4 file instead of HLS, to test playback speed. Converts on first play, using as much space as the download.",
+                     label: "Play HD Downloads as MP4",
+                     isOn: AppSettings.mp4SpeedTestEnabled,
+                     action: #selector(mp4TestSwitchChanged(_:)),
+                     at: &y, screenWidth: w, width: width, pad: pad)
         y += 16
 
         // The crash log is separate from the debug log above: always recorded, written straight
@@ -583,6 +589,10 @@ class SettingsVC: UIViewController, UIGestureRecognizerDelegate, UIAlertViewDele
     @objc private func statsSwitchChanged(_ sender: UISwitch) {
         AppSettings.playerStats = sender.isOn
         VideoPlayer.shared.statsSettingChanged()
+    }
+
+    @objc private func mp4TestSwitchChanged(_ sender: UISwitch) {
+        AppSettings.mp4SpeedTestEnabled = sender.isOn
     }
 
     @objc private func copyDebugTapped() {
