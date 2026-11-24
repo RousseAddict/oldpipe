@@ -22,6 +22,8 @@ class SettingsVC: UIViewController, UIGestureRecognizerDelegate, UIAlertViewDele
     private var cacheSizeLabel: UILabel!
     private var debugCountLabel: UILabel!
     private var copyBtn: UIButton?
+    private var exportJSON: String?   // nil until loadHeavyData has built it
+    private var exportSpinner: UIActivityIndicatorView?
     private var qualityBtn: UIButton?
     private var fpsBtn: UIButton?
     private var captionLangBtn: UIButton?
@@ -75,21 +77,29 @@ class SettingsVC: UIViewController, UIGestureRecognizerDelegate, UIAlertViewDele
         loadHeavyData()
     }
 
-    // Compute the export JSON + disk-cache size on a background queue, then fill the fields and
-    // remove the spinner on the main thread.
+    // Compute the export JSON, then the disk-cache size, on a background queue — and show each
+    // the moment it is ready. They used to land together, so the Export field stayed blank for
+    // as long as the cache scan ran: that is a stat() of every thumbnail ever saved (the disk
+    // cache has no cap), which after months of use takes many seconds on a 4S. The page-wide
+    // spinner could not say "still loading" either: the scroll view is added over it in
+    // setupUI — hence exportSpinner, inside the field itself.
+    // loadQueue is serial, so refreshCacheSize's scan is queued behind the JSON.
     private func loadHeavyData() {
         SettingsVC.loadQueue.async { [weak self] in
             let json = self?.buildExportJSON() ?? "{}"
-            let bytes = AsyncImageView.diskCacheSize()
             AppQueue.main.async {
                 guard let self = self else { return }
+                self.exportJSON = json
                 self.exportView.text = json
-                self.cacheSizeLabel.text = "Current cache size: \(self.formatBytes(bytes))"
+                self.exportSpinner?.stopAnimating()
+                self.exportSpinner?.removeFromSuperview()
+                self.exportSpinner = nil
                 self.loadingSpinner?.stopAnimating()
                 self.loadingSpinner?.removeFromSuperview()
                 self.loadingSpinner = nil
             }
         }
+        refreshCacheSize()
     }
 
     private func setupUI() {
@@ -169,6 +179,16 @@ class SettingsVC: UIViewController, UIGestureRecognizerDelegate, UIAlertViewDele
         exportView.layer.cornerRadius = 6
         exportView.autoresizingMask = iPadFlexWidth
         scrollView.addSubview(exportView)
+
+        // In the field until loadHeavyData fills it: the JSON is every subscription, playlist
+        // and group, which takes a few seconds to build on a 4S with a big library. Centring
+        // margins keep it in the middle when the iPad form widens.
+        let spin = UIActivityIndicatorView(style: .white)
+        spin.center = CGPoint(x: pad + contentW / 2, y: y + 75)
+        spin.autoresizingMask = [.flexibleLeftMargin, .flexibleRightMargin]
+        spin.startAnimating()
+        scrollView.addSubview(spin)
+        exportSpinner = spin
         y += 150 + 10
 
         let copy = makeButton("Copy to Clipboard", at: y, width: contentW, pad: pad, accent: false)
@@ -592,8 +612,11 @@ class SettingsVC: UIViewController, UIGestureRecognizerDelegate, UIAlertViewDele
         return str
     }
 
+    // Copies the JSON itself, so a tap while the spinner is still up copies nothing rather
+    // than an empty field.
     @objc private func copyTapped() {
-        UIPasteboard.general.string = exportView.text
+        guard let json = exportJSON else { return }
+        UIPasteboard.general.string = json
         flash(copyBtn, "Copied \u{2713}", revertTo: "Copy to Clipboard")
     }
 
@@ -627,7 +650,7 @@ class SettingsVC: UIViewController, UIGestureRecognizerDelegate, UIAlertViewDele
         guard !raw.isEmpty, let data = raw.data(using: .utf8),
               let obj = try? JSONSerialization.jsonObject(with: data, options: []),
               let dict = obj as? [String: Any] else {
-            setStatus("Could not read the pasted text. Make sure it's the full exported JSON.", ok: false)
+            showImportResult("Import Failed", "Could not read the pasted text. Make sure it's the full exported JSON.")
             return
         }
 
@@ -653,10 +676,22 @@ class SettingsVC: UIViewController, UIGestureRecognizerDelegate, UIAlertViewDele
         }
 
         if subCount == 0 && plCount == 0 && grCount == 0 {
-            setStatus("No subscriptions, playlists or groups found in the pasted text.", ok: false)
+            showImportResult("Nothing Imported", "No subscriptions, playlists or groups found in the pasted text.")
         } else {
-            setStatus("Imported \(subCount) subscription(s), \(plCount) playlist(s) and \(grCount) group(s).", ok: true)
+            showImportResult("Import Complete", "Imported \(subCount) subscription(s), \(plCount) playlist(s) and \(grCount) group(s).")
         }
+    }
+
+    // Import answers with an alert, not the status line: that line sits under Reset All, well
+    // below the Import button, so its result went unseen. No delegate — it only says what
+    // happened, and alertView(_:clickedButtonAt:) belongs to the two reset alerts.
+    // Empty init + addButton: the variadic otherButtonTitles: init crashes on the 5.1.5 runtime.
+    private func showImportResult(_ title: String, _ message: String) {
+        let alert = UIAlertView()
+        alert.title = title
+        alert.message = message
+        alert.addButton(withTitle: "OK")
+        alert.show()
     }
 
     private func setStatus(_ text: String, ok: Bool) {
