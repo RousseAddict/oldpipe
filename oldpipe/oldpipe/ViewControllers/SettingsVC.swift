@@ -224,7 +224,7 @@ class SettingsVC: UIViewController, UIGestureRecognizerDelegate, UIAlertViewDele
 
         // ── Cache ──────────────────────────────────────────────────────────────────
         y = addHeader("Cache", at: y, width: contentW, pad: pad)
-        y = addSubtitle("Clears the cached home feed and downloaded thumbnails. Your subscriptions and playlists are kept.",
+        y = addSubtitle("Thumbnails not seen for 30 days are removed automatically. Reset Cache clears the cached home feed and all thumbnails now. Your subscriptions and playlists are kept.",
                         at: y, width: contentW, pad: pad)
 
         cacheSizeLabel = UILabel(frame: CGRect(x: pad, y: y, width: contentW, height: 20))
@@ -473,7 +473,7 @@ class SettingsVC: UIViewController, UIGestureRecognizerDelegate, UIAlertViewDele
         }
     }
 
-    private func formatBytes(_ bytes: Int) -> String {
+    private func formatBytes(_ bytes: Int64) -> String {
         if bytes <= 0 { return "0 KB" }
         let mb = Double(bytes) / (1024.0 * 1024.0)
         if mb >= 1.0 { return String(format: "%.1f MB", mb) }

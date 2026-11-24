@@ -168,6 +168,7 @@ class AsyncImageView: UIImageView {
             }
             if let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
                let img = safeDecode(data) {
+                markSeen(path)
                 cache.setObject(img, forKey: url as NSString, cost: bitmapCost(img))
                 AppQueue.main.async { finish(req, url: url, image: img) }
                 return
@@ -233,20 +234,131 @@ class AsyncImageView: UIImageView {
         Int(image.size.width * image.scale * image.size.height * image.scale) * 4
     }
 
-    // MARK: - Cache size (Settings display)
-    // Total bytes of every thumbnail currently on disk. diskCacheDir is private, so this
-    // helper lives inside the class to expose the size without leaking the path.
-    static func diskCacheSize() -> Int {
-        guard let files = try? FileManager.default.contentsOfDirectory(atPath: diskCacheDir) else { return 0 }
-        var total = 0
-        for f in files {
-            let p = (diskCacheDir as NSString).appendingPathComponent(f)
-            if let attrs = try? FileManager.default.attributesOfItem(atPath: p),
-               let bytes = (attrs[.size] as? NSNumber)?.intValue {
-                total += bytes
+    // MARK: - Disk cache upkeep
+    //
+    // The disk cache used to grow for as long as the app was installed: one file per thumbnail
+    // or avatar ever shown, gone only with Settings → Reset Cache. Now a file not seen for 30
+    // days is deleted, and if the folder is still over 50 MB the oldest go until it is under 40.
+    //
+    // "Seen" is the file's modification date. A file is written once, when it is downloaded,
+    // so a read from disk moves the date forward — only once it is over a week old, so a
+    // thumbnail shown every day costs one metadata write a week, not one per read.
+    //
+    // Plain stat / utimes / unlink, not FileManager: attributesOfItem builds and bridges a
+    // dictionary per file, which over a few thousand files is seconds on a 4S.
+
+    private static let maxAge = 30 * 86_400            // seconds unseen before a file goes
+    private static let touchAge = 7 * 86_400           // how stale a date gets before a read renews it
+    private static let sizeCap: Int64 = 50 * 1024 * 1024
+    private static let sizeTarget: Int64 = 40 * 1024 * 1024
+    private static let trimInterval: Double = 86_400   // a run at most once a day
+    // Deletions per run. The first run after this shipped can find thousands of old files; a
+    // capped run keeps each trip to the background short and the rest waits for the next one.
+    private static let trimBatch = 1000
+    private static let trimmedAtKey = "image_cache_trimmed_at"
+    private static let trimQueue = AppQueue(label: "com.oldpipe.imagetrim")
+    private static var trimRunning = false             // main thread only
+
+    private struct CacheFile {
+        let name: String
+        let mtime: Int
+        let size: Int64
+    }
+
+    // decodeQueue, on every disk hit: one stat, and a utimes at most once a week per file.
+    private static func markSeen(_ path: String) {
+        var st = stat()
+        guard stat(path, &st) == 0 else { return }
+        if Int(time(nil)) - Int(st.st_mtimespec.tv_sec) > touchAge {
+            utimes(path, nil)
+        }
+    }
+
+    // Every file in the cache with its date and size.
+    private static func scanDiskCache() -> [CacheFile] {
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: diskCacheDir) else { return [] }
+        var out: [CacheFile] = []
+        out.reserveCapacity(names.count)
+        var st = stat()
+        for name in names {
+            guard stat(diskCacheDir + "/" + name, &st) == 0 else { continue }
+            out.append(CacheFile(name: name, mtime: Int(st.st_mtimespec.tv_sec), size: Int64(st.st_size)))
+        }
+        return out
+    }
+
+    // Total bytes of every thumbnail on disk, for Settings. Int64: Int is 32 bits on armv7 and
+    // would trap past 2 GB.
+    static func diskCacheSize() -> Int64 {
+        return scanDiskCache().reduce(0) { $0 + $1.size }
+    }
+
+    // Applies the rule above. Returns false when it stopped before the end — the batch cap, or
+    // iOS ending the background time — so the next run picks up the rest.
+    private static func trimDiskCache(shouldStop: () -> Bool) -> Bool {
+        let cutoff = Int(time(nil)) - maxAge
+        var doomed: [String] = []
+        var kept: [CacheFile] = []
+        var total: Int64 = 0
+        for f in scanDiskCache() {
+            if f.mtime < cutoff { doomed.append(f.name) } else { kept.append(f); total += f.size }
+        }
+        if total > sizeCap {
+            kept.sort { $0.mtime < $1.mtime }
+            for f in kept {
+                if total <= sizeTarget { break }
+                doomed.append(f.name)
+                total -= f.size
             }
         }
-        return total
+        for (i, name) in doomed.enumerated() {
+            if i >= trimBatch || shouldStop() { return false }
+            unlink(diskCacheDir + "/" + name)
+        }
+        return true
+    }
+
+    // Set from the expiration handler (main), read on trimQueue.
+    private final class TrimRun {
+        var task = UIBackgroundTaskIdentifier.invalid   // main thread only
+        private var _stop = false
+        var stop: Bool {
+            get { objc_sync_enter(self); defer { objc_sync_exit(self) }; return _stop }
+            set { objc_sync_enter(self); _stop = newValue; objc_sync_exit(self) }
+        }
+    }
+
+    // From applicationDidEnterBackground, so it never competes with a launch or a scroll: at
+    // most once a day, on its own queue, inside a background task so iOS lets it finish. A run
+    // cut short leaves the day unmarked and the next trip to the background carries on.
+    // Returns whether a run started (AppDelegate hangs the day's other upkeep on it).
+    @discardableResult
+    static func trimDiskCacheIfDue() -> Bool {
+        guard !trimRunning else { return false }
+        let now = Date().timeIntervalSince1970
+        let last = UserDefaults.standard.double(forKey: trimmedAtKey)
+        guard now - last >= trimInterval || now < last else { return false }   // now < last: clock moved back
+        trimRunning = true
+        let run = TrimRun()
+        run.task = UIApplication.shared.beginBackgroundTask(expirationHandler: {
+            run.stop = true
+            endTrim(run)   // iOS kills an app whose task outlives its time
+        })
+        trimQueue.async {
+            let finished = trimDiskCache(shouldStop: { run.stop })
+            AppQueue.main.async {
+                if finished { UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: trimmedAtKey) }
+                trimRunning = false
+                endTrim(run)
+            }
+        }
+        return true
+    }
+
+    private static func endTrim(_ run: TrimRun) {
+        guard run.task != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(run.task)
+        run.task = .invalid
     }
 
     // MARK: - Cache purge (Settings → Reset Cache)

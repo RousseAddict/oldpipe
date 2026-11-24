@@ -483,6 +483,12 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
 
     func applicationDidEnterBackground(_ application: UIApplication) {
         CastController.shared.appDidEnterBackground()
+        // The day's cache upkeep, here so it never competes with a launch or a scroll: old
+        // thumbnails off the disk (at most once a day, off the main thread), and with them
+        // the cached feeds of channels no longer subscribed.
+        if AsyncImageView.trimDiskCacheIfDue() {
+            HomeVC.pruneFeedCache()
+        }
     }
 
     // Chain-endpoint fallback for remote-control events (PlayerWindow handles them first).

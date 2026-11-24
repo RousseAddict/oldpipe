@@ -100,6 +100,11 @@ class HomeVC: UIViewController, UITableViewDataSource, UITableViewDelegate {
         feedCache.clear()
     }
 
+    // Once a day from AppDelegate: forget the cached feeds of channels no longer subscribed.
+    static func pruneFeedCache() {
+        feedCache.retainOnly(Set(SubscriptionManager.all().map { $0.id }))
+    }
+
     init(groupId: String? = nil) {
         self.groupId = groupId
         super.init(nibName: nil, bundle: nil)
@@ -1061,6 +1066,23 @@ private final class FeedCache: NSObject {
             for (videoId, ts) in perChannel where ts > 0 { out[videoId] = ts }
         }
         return out
+    }
+
+    // Drops every list kept for a channel outside `channelIds` (see HomeVC.pruneFeedCache).
+    // Only the lists of subscribed channels are ever read back, so an unsubscribed channel's
+    // stayed in the file for good. Writes only when something went.
+    func retainOnly(_ channelIds: Set<String>) {
+        var removed = false
+        func prune<T>(_ d: inout [String: T]) {
+            for key in Array(d.keys) where !channelIds.contains(key) {
+                d[key] = nil
+                removed = true
+            }
+        }
+        prune(&videos.byChannel); prune(&videos.fetchedAt); prune(&videos.failedAt)
+        prune(&shorts.byChannel); prune(&shorts.fetchedAt); prune(&shorts.failedAt)
+        prune(&shortsDates)
+        if removed { setNeedsSave() }
     }
 
     // Settings → Reset Cache / Reset All.
