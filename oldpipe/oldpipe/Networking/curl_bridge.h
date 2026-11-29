@@ -61,4 +61,8 @@ long        curl_bridge_recv(CurlHandle h, void *buf, long len, long timeout_ms)
    Returns 1 answered, 0 refused or silent, -1 no socket to probe with (no verdict). */
 int         curl_bridge_loopback_answers(unsigned short port, long timeout_ms);
 
+/* Not curl: the app's resident memory in bytes, for the player stats overlay. Here only
+   because this header is already bridged to Swift. 0 if the kernel refuses. */
+unsigned long long oldpipe_resident_bytes(void);
+
 #endif

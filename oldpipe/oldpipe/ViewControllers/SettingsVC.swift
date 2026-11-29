@@ -289,6 +289,13 @@ class SettingsVC: UIViewController, UIGestureRecognizerDelegate, UIAlertViewDele
         scrollView.addSubview(clearDebug)
         y += 44 + 28
 
+        addSwitchRow(subtitle: "Shows playback numbers over the video: format, dropped frames, buffer, network speed and memory. With Debug Logging on, each video also adds a one-line summary to the log.",
+                     label: "Player Stats",
+                     isOn: AppSettings.playerStats,
+                     action: #selector(statsSwitchChanged(_:)),
+                     at: &y, screenWidth: w, width: contentW, pad: pad)
+        y += 16
+
         // The crash log is separate from the debug log above: always recorded, written straight
         // to disk, and it covers the launch path — so it is the one to ask a user for when the
         // app dies before it can show anything.
@@ -431,6 +438,11 @@ class SettingsVC: UIViewController, UIGestureRecognizerDelegate, UIAlertViewDele
 
     @objc private func debugSwitchChanged(_ sender: UISwitch) {
         AppSettings.debugLoggingEnabled = sender.isOn
+    }
+
+    @objc private func statsSwitchChanged(_ sender: UISwitch) {
+        AppSettings.playerStats = sender.isOn
+        VideoPlayer.shared.statsSettingChanged()
     }
 
     @objc private func copyDebugTapped() {

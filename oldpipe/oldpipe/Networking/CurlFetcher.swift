@@ -63,6 +63,8 @@ final class CurlRangeCtx {
     // and when to give up if it still hasn't been.
     var feedResumed = false
     var firstByteDeadline: TimeInterval = .greatestFiniteMagnitude   // systemUptime: monotonic
+    // Count the bytes in StreamMeter: a playback fetch, not an offline download.
+    var meter = false
     let shouldAbort: () -> Bool
     init(shouldAbort: @escaping () -> Bool) { self.shouldAbort = shouldAbort }
 }
@@ -75,6 +77,7 @@ private let curlRangeWriteCallback: @convention(c) (UnsafeRawPointer?, Int, Int,
     // as StreamProxy's body callback).
     if !ctx.feedResumed { ctx.feedResumed = true; CurlFetcher.resumeFeed() }
     if ctx.aborted { return 0 }
+    if ctx.meter { StreamMeter.add(bytes) }
     ctx.data.append(Data(bytes: ptr, count: bytes))
     return bytes
 }
@@ -177,12 +180,14 @@ class CurlFetcher {
     // Requires the EXACT ranged byte count: a 200 (server ignored the range) or a truncated
     // body would silently corrupt fragment offsets downstream. Returns nil on network error,
     // non-206, abort, or any short/over-long body.
+    // `meter`: count the bytes as playback traffic (StreamMeter) — the stream proxy's fetches.
     static func rangeFetch(url: String, start: Int64, end: Int64, timeout: Int = 60,
-                           timing: CurlTiming? = nil,
+                           timing: CurlTiming? = nil, meter: Bool = false,
                            shouldAbort: @escaping () -> Bool = { false }) -> Data? {
         guard end >= start else { return nil }
         _ = curlGlobalInit
         let ctx = CurlRangeCtx(shouldAbort: shouldAbort)
+        ctx.meter = meter
         let ctxPtr = Unmanaged.passUnretained(ctx).toOpaque()
 
         guard let h = curl_bridge_init() else { return nil }

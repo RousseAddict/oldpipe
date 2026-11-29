@@ -96,6 +96,7 @@
 		BB000001000000000000BC22 /* DebugLog.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB000001000000000000BB22 /* DebugLog.swift */; };
 		BB000001000000000000BC15 /* PlaylistManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB000001000000000000BB15 /* PlaylistManager.swift */; };
 		BB000001000000000000BC12 /* VideoPlayer.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB000001000000000000BB12 /* VideoPlayer.swift */; };
+		BB000001000000000000BC3A /* PlayerStats.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB000001000000000000BB3A /* PlayerStats.swift */; };
 		BB000001000000000000BC0E /* ChannelVC.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB000001000000000000BB0E /* ChannelVC.swift */; };
 		BB000001000000000000BC0F /* HomeVC.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB000001000000000000BB0F /* HomeVC.swift */; };
 		BB000001000000000000BC10 /* ManageSubscriptionsVC.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB000001000000000000BB10 /* ManageSubscriptionsVC.swift */; };
@@ -224,6 +225,7 @@
 		BB000001000000000000BB22 /* DebugLog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DebugLog.swift; sourceTree = "<group>"; };
 		BB000001000000000000BB15 /* PlaylistManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlaylistManager.swift; sourceTree = "<group>"; };
 		BB000001000000000000BB12 /* VideoPlayer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VideoPlayer.swift; sourceTree = "<group>"; };
+		BB000001000000000000BB3A /* PlayerStats.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlayerStats.swift; sourceTree = "<group>"; };
 		BB000001000000000000BB0E /* ChannelVC.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChannelVC.swift; sourceTree = "<group>"; };
 		BB000001000000000000BB0F /* HomeVC.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HomeVC.swift; sourceTree = "<group>"; };
 		BB000001000000000000BB10 /* ManageSubscriptionsVC.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ManageSubscriptionsVC.swift; sourceTree = "<group>"; };
@@ -407,6 +409,7 @@
 				BB000001000000000000BB2E /* CrashLog.swift */,
 				BB000001000000000000BB32 /* LegacyDispatch.swift */,
 				BB000001000000000000BB12 /* VideoPlayer.swift */,
+				BB000001000000000000BB3A /* PlayerStats.swift */,
 			);
 			name = Models;
 			path = Models;
@@ -661,6 +664,7 @@
 				BB000001000000000000BC22 /* DebugLog.swift in Sources */,
 				BB000001000000000000BC15 /* PlaylistManager.swift in Sources */,
 				BB000001000000000000BC12 /* VideoPlayer.swift in Sources */,
+				BB000001000000000000BC3A /* PlayerStats.swift in Sources */,
 				BB000001000000000000BC0E /* ChannelVC.swift in Sources */,
 				BB000001000000000000BC0F /* HomeVC.swift in Sources */,
 				BB000001000000000000BC10 /* ManageSubscriptionsVC.swift in Sources */,

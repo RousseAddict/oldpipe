@@ -223,6 +223,13 @@ class YoutubeAPI {
         return e.answer
     }
 
+    // The format with this itag in the video's remembered answer, whatever its age: the player
+    // stats only read its mime type, label and fps. nil once the answer has been dropped.
+    static func recentStream(videoId: String, itag: Int) -> VideoStream? {
+        return recentAnswers.first(where: { $0.videoId == videoId })?
+            .answer.streams.first(where: { $0.itag == itag })
+    }
+
     // Drop a video's answer — its stream failed, so its URLs may no longer work.
     static func forgetAnswer(for videoId: String) {
         recentAnswers.removeAll { $0.videoId == videoId }
@@ -1226,7 +1233,8 @@ class YoutubeAPI {
                     streams.append(VideoStream(url: url, itag: itag, mimeType: mime,
                                                quality: quality, contentLength: clen,
                                                initEnd: rangeEnd(fmt["initRange"]),
-                                               indexEnd: rangeEnd(fmt["indexRange"])))
+                                               indexEnd: rangeEnd(fmt["indexRange"]),
+                                               fps: (fmt["fps"] as? NSNumber)?.intValue ?? 0))
                 }
             }
         }

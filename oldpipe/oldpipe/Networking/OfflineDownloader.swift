@@ -583,6 +583,8 @@ final class PrefetchSlot {
     let seg: Int
     let vTiming = CurlTiming()
     let aTiming = CurlTiming()
+    // Set by StreamProxy, whose segments are playback traffic for the stats overlay.
+    var meter = false
 
     private let sem = AppSemaphore(value: 0)
     private let lock = NSLock()
@@ -612,13 +614,13 @@ final class PrefetchSlot {
         var vOK = true
         if let vURL = vURL, let vr = vr {
             v = CurlFetcher.rangeFetch(url: vURL, start: vr.start, end: vr.end,
-                                       timing: vTiming, shouldAbort: stop)
+                                       timing: vTiming, meter: meter, shouldAbort: stop)
             vOK = v != nil
         }
         // Same short-circuit as the serial version: no point fetching audio for a segment
         // whose video half already failed.
         let a = vOK ? CurlFetcher.rangeFetch(url: aURL, start: ar.start, end: ar.end,
-                                             timing: aTiming, shouldAbort: stop)
+                                             timing: aTiming, meter: meter, shouldAbort: stop)
                     : nil
         lock.lock(); vData = v; aData = a; lock.unlock()
         sem.signal()

@@ -228,6 +228,18 @@ enum AppSettings {
             UserDefaults.standard.synchronize()
         }
     }
+
+    private static let playerStatsKey = "player_stats_enabled"
+
+    // Off by default. When on, the video shows the PlayerStats overlay (format, dropped frames,
+    // buffer, network, speed, memory), refreshed once a second.
+    static var playerStats: Bool {
+        get { UserDefaults.standard.bool(forKey: playerStatsKey) }
+        set {
+            UserDefaults.standard.set(newValue, forKey: playerStatsKey)
+            UserDefaults.standard.synchronize()
+        }
+    }
 }
 
 @UIApplicationMain
@@ -310,6 +322,8 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
     // so `uiopen oldpipe://history/0` over SSH opens History's newest video the way a tap
     // would, which lets a video-page crash be chased with nobody at the screen.
     //   oldpipe://snapshot              the screen as Documents/snapshot.png
+    //   oldpipe://debuglog              the Debug Log as Documents/debuglog.txt (iOS 5 never writes
+    //                                   the pasteboard to disk, so Copy Debug Log can't be read)
     //   oldpipe://scroll/<y>, oldpipe://back   scroll the top page / pop it
     //   oldpipe://search[/<query>]      open Search as its bar button does, optionally running <query>
     //   oldpipe://tap/<row>             select row <row> of the top page's list, as a tap would
@@ -324,6 +338,11 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
                      sourceApplication: String?, annotation: Any) -> Bool {
         if url.host == "snapshot" {
             saveSnapshot()
+            return true
+        }
+        if url.host == "debuglog" {
+            let docs = NSSearchPathForDirectoriesInDomains(.documentDirectory, .userDomainMask, true)[0]
+            try? DebugLog.exportText().write(toFile: docs + "/debuglog.txt", atomically: true, encoding: .utf8)
             return true
         }
         if url.host == "scroll", let y = Double(url.lastPathComponent),

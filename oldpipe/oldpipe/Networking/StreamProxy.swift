@@ -19,6 +19,27 @@ import Darwin
 // Uses only raw POSIX sockets + the already-vetted curl bridge (no new third-party code).
 // iOS 6/7 have no App Transport Security, so http://127.0.0.1 loads without exception.
 
+// Every byte the proxy pulls off the network for playback (progressive and live transfers
+// here, transmux segments and heads through CurlFetcher.rangeFetch), for the network line of
+// the player stats. Counted on curl's threads: one locked add per chunk of ~16 KB.
+enum StreamMeter {
+    private static let lock = NSLock()
+    private static var bytes: Int64 = 0
+    static func add(_ n: Int) { lock.lock(); bytes += Int64(n); lock.unlock() }
+    static var total: Int64 { lock.lock(); defer { lock.unlock() }; return bytes }
+}
+
+// What a URL handed to the player stands for, for the player stats: the route and the
+// googlevideo URLs behind it (empty when there are none). See StreamProxy.source(for:).
+struct ProxySource {
+    enum Kind { case mp4, hls, offlineHLS, live }
+    let kind: Kind
+    var videoURL = ""
+    var audioURL = ""
+    var liveHeight = 0
+    var liveFps = 0
+}
+
 private final class ProxyConn {
     let clientFd: Int32
     // The route generation this connection was created for. When StreamProxy.currentGen moves
@@ -84,6 +105,7 @@ private let proxyBodyCallback: @convention(c) (UnsafeRawPointer?, Int, Int, Unsa
     let bytes = size * nmemb
     guard let ptr = ptr, let userdata = userdata else { return 0 }
     let conn = Unmanaged<ProxyConn>.fromOpaque(userdata).takeUnretainedValue()
+    StreamMeter.add(bytes)
     if conn.aborted { return 0 }
     // A resume leg that didn't come back as a 206 isn't a continuation of what we already sent:
     // swallow its body rather than splicing it into the stream (the leg is retried/abandoned by
@@ -316,6 +338,27 @@ final class StreamProxy: NSObject {
     func isSuperseded(_ gen: UInt64) -> Bool {
         lock.lock(); defer { lock.unlock() }
         return gen < currentGen
+    }
+
+    // Which of this proxy's routes `url` is, and what it serves. nil for anything else (a
+    // file, a direct googlevideo URL). Read by the player stats when a video loads.
+    func source(for url: URL) -> ProxySource? {
+        guard url.host == "127.0.0.1" else { return nil }
+        let parts = url.path.split(separator: "/").map(String.init)
+        lock.lock(); defer { lock.unlock() }
+        if parts.count == 1, let r = routes[parts[0]] {
+            return ProxySource(kind: .mp4, videoURL: r.url)
+        }
+        guard parts.count >= 2 else { return nil }
+        if parts[0] == "hls", let s = hlsSessions[parts[1]] {
+            return s.localDir == nil
+                ? ProxySource(kind: .hls, videoURL: s.videoURL, audioURL: s.audioURL)
+                : ProxySource(kind: .offlineHLS)
+        }
+        if parts[0] == "live", let s = liveSessions[parts[1]] {
+            return ProxySource(kind: .live, liveHeight: s.height, liveFps: s.fps)
+        }
+        return nil
     }
 
     // Abort any in-flight proxy transfer — called when the current video ENDS or the player is
@@ -781,6 +824,7 @@ final class StreamProxy: NSObject {
         let wasAhead = got.v != nil && got.a != nil
         if !wasAhead && !isSuperseded(gen) {
             let s = PrefetchSlot(seg: seg)
+            s.meter = true
             s.fill(vURL: session.videoURL, vr: vr, aURL: session.audioURL, ar: ar,
                    abort: { StreamProxy.shared.isSuperseded(gen) })
             got = s.waitResult()
@@ -822,6 +866,7 @@ final class StreamProxy: NSObject {
               let vr = HLSTransmuxer.videoRange(info, seg: seg),
               let ar = HLSTransmuxer.audioRange(info, seg: seg) else { return }
         let slot = PrefetchSlot(seg: seg)
+        slot.meter = true
         lock.lock()
         let latest = session.lastAsked
         if latest != asked {
@@ -913,7 +958,7 @@ final class StreamProxy: NSObject {
     // shared with OfflineDownloader (which passes its own cancellation check instead).
     // Segments are fetched through PrefetchSlot, with the same check (see makeSegment).
     private func fetchRange(url: String, start: Int64, end: Int64, gen: UInt64) -> Data? {
-        return CurlFetcher.rangeFetch(url: url, start: start, end: end) {
+        return CurlFetcher.rangeFetch(url: url, start: start, end: end, meter: true) {
             StreamProxy.shared.isSuperseded(gen)
         }
     }

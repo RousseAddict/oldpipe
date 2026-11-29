@@ -147,6 +147,9 @@ struct VideoStream {
     // bytes=0-indexEnd yields the full init+sidx head that HLSTransmuxer.parse needs.
     var initEnd: Int64 = -1
     var indexEnd: Int64 = -1
+    // Frames per second (`fps` in the player response), 0 for audio and when absent. Read by
+    // the player stats, which estimate the frames shown from it.
+    var fps: Int = 0
 
     // Progressive = one file carrying BOTH video and audio (`formats[]`, itag 18/22): directly
     // playable by AVPlayer, and the only kind a download or a Chromecast can use. Adaptive

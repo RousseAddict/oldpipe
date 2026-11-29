@@ -9,6 +9,7 @@
 #include <unistd.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
+#include <mach/mach.h>
 
 /* Wrapper struct — holds easy handle + header slist so both are freed together */
 typedef struct {
@@ -312,4 +313,13 @@ int curl_bridge_loopback_answers(unsigned short port, long timeout_ms) {
     }
     close(fd);
     return answered;
+}
+
+/* TASK_BASIC_INFO, the oldest flavour, so iOS 5 answers it too. The header picks the 32- or
+   64-bit variant to match the struct on each architecture. */
+unsigned long long oldpipe_resident_bytes(void) {
+    struct task_basic_info info;
+    mach_msg_type_number_t count = TASK_BASIC_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_BASIC_INFO, (task_info_t)&info, &count) != KERN_SUCCESS) return 0;
+    return (unsigned long long)info.resident_size;
 }

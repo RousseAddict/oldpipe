@@ -15,7 +15,9 @@ class VideoPlayer {
 
     // Persistent layer — each VideoPlayerVC reattaches it into its own video container
     // (and the fullscreen overlay). Removing it from a superlayer does NOT stop audio.
-    let layer = AVPlayerLayer()
+    // A PlayerLayer so the stats overlay travels with the picture (see PlayerStats.swift).
+    let layer = PlayerLayer()
+    private let stats = PlayerStats()
 
     private(set) var player: AVPlayer?
     private(set) var item: AVPlayerItem?
@@ -44,11 +46,11 @@ class VideoPlayer {
     // `wantsPlayback` is the user's intent, so a deliberate pause is never mistaken for a
     // drop. It is the singleton's own state rather than `player.rate` because AVPlayer drops
     // the rate to 0 on a stall too — the whole thing we are trying to detect.
-    private var wantsPlayback = false
+    private(set) var wantsPlayback = false
     private var lastTickSeconds: Double = -1
     private var stalledTicks = 0
     private var recoveryAttempts = 0
-    private var recovering = false
+    private(set) var recovering = false
     private var recoveryTimer: Timer?
 
     // Seconds of no progress before the stream is presumed dead. Generous enough to ride out
@@ -210,6 +212,8 @@ class VideoPlayer {
         // Must be read before currentVideo is reassigned below. A recovery reloads the SAME
         // video (quality is kept — that is the point); anything else is a new video.
         let isSameVideo = (currentVideo?.id == video.id)
+        // A recovery's reload carries on the stats of the stream it replaces.
+        let continuesStats = recovering && isSameVideo
         // load() can hold the main thread for seconds on iOS 6 (see VideoPlayerVC.playTapped);
         // these timings say which step does it.
         let t0 = CFAbsoluteTimeGetCurrent()
@@ -284,6 +288,7 @@ class VideoPlayer {
         stalledTicks = 0
         rateZeroTicks = 0
         if !recovering { recoveryAttempts = 0 }
+        stats.begin(video: video, url: url, isLocal: isLocal, continuing: continuesStats)
         updateNowPlayingInfo()
         startTicker()
     }
@@ -364,6 +369,7 @@ class VideoPlayer {
         DebugLog.log("VideoPlayer", "replay id=\(v.id)")
         hasEnded = false
         resetTailWatch()
+        stats.restart()
         p.seek(to: CMTime.zero, toleranceBefore: CMTime.zero, toleranceAfter: CMTime.zero)
         wantsPlayback = true
         p.rate = effectiveRate
@@ -543,6 +549,7 @@ class VideoPlayer {
         let dur = CMTimeGetSeconds(it.duration)
         guard dur.isFinite, dur > 0 else { return }
         hasEnded = false   // scrubbed back: play carries on from there (see isFinished)
+        stats.noteSeek()
         player?.seek(to: CMTimeMakeWithSeconds(f * dur, preferredTimescale: 600))
         updateNowPlayingInfo()
     }
@@ -565,6 +572,7 @@ class VideoPlayer {
         if target < 0 { target = 0 }
         if dur > 0, target > dur { target = dur }
         hasEnded = false
+        stats.noteSeek()
         player?.seek(to: CMTimeMakeWithSeconds(target, preferredTimescale: 600),
                      toleranceBefore: CMTime.zero, toleranceAfter: CMTime.zero)
         updateNowPlayingInfo()
@@ -590,6 +598,7 @@ class VideoPlayer {
     // Full teardown — used by the mini bar's close button. Casting tears the phone's player
     // down the same way but keeps the queue, which goes on driving Next and autoplay on the TV.
     func stop(keepQueue: Bool = false) {
+        stats.close("closed")
         if isBoosting { dropBoost("stopped") }
         saveResume()
         if !keepQueue { clearQueue() }
@@ -617,6 +626,7 @@ class VideoPlayer {
     // competing with the fallback download; (2) isActive() checks `item != nil`, so a lingering
     // item makes the download-completion handler skip auto-play and freeze at "Downloading 100%".
     func abandonLoad() {
+        stats.close("abandoned")
         if isBoosting { dropBoost("load abandoned") }
         cancelRecovery()
         wantsPlayback = false
@@ -647,6 +657,7 @@ class VideoPlayer {
             return
         }
         DebugLog.log("VideoPlayer", "ended id=\(currentVideo?.id ?? "nil") via=\(frozenTail ? "frozen tail" : "end notice") at=\(String(format: "%.1f/%.1f", currentSeconds, durationSeconds))s")
+        stats.finish("ended")
         if isBoosting { dropBoost("ended") }
         wantsPlayback = false
         resetTailWatch()
@@ -774,6 +785,7 @@ class VideoPlayer {
         recovering = true
         recoveryAttempts += 1
         stalledTicks = 0
+        stats.noteReconnect()
         // The answer this stream came from is now suspect (its URLs are tied to an IP that may
         // have changed), so a page reopened meanwhile must not be handed it back; the re-resolve
         // below fetches afresh and leaves its own answer in its place.
@@ -1017,6 +1029,10 @@ class VideoPlayer {
 
     // MARK: - Ticker (now-playing + resume persistence, independent of any VC)
 
+    // Settings > Debug > Player Stats was switched: show or take down the overlay now rather
+    // than at the next tick.
+    func statsSettingChanged() { stats.settingChanged() }
+
     private func startTicker() {
         ticker?.invalidate()
         let t = Timer(timeInterval: 1.0, target: TickProxy { [weak self] in self?.tick() },
@@ -1026,6 +1042,7 @@ class VideoPlayer {
     }
 
     private func tick() {
+        stats.tick()
         if checkPlaybackAlive() { return }
         guard item?.status == .readyToPlay else { return }
         if checkStuckAtEnd() { return }
