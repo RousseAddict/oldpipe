@@ -247,6 +247,15 @@ class VideoPlayerVC: UIViewController, UIActionSheetDelegate, UIAlertViewDelegat
     private var isScrubbing = false
     private var fsAngle: CGFloat = CGFloat(Double.pi / 2)
     private var fsActive = false
+    #if IOS7_TARGET || IOS8_TARGET
+    // iPhone, iOS 7+ builds: landscape fullscreen turns the interface itself (rotateInterface).
+    // True exactly while that fullscreen is up — AppDelegate's nav delegate reads it, and it is
+    // the only thing that lets any page of the app face landscape on iPhone.
+    private(set) var landscapeLocked = false
+    // Set while rotateInterface forces the device orientation: that posts a device-orientation
+    // change of its own, which must not come back into orientationChanged.
+    private var forcingRotation = false
+    #endif
 
     // iOS 7+ view-controller-based status bar control (ignored on iOS 6).
     override var prefersStatusBarHidden: Bool { return fsActive }
@@ -724,7 +733,13 @@ class VideoPlayerVC: UIViewController, UIActionSheetDelegate, UIAlertViewDelegat
         activeItag = nil
         resetCaptions()   // the new video has its own track list (refetched by loadStreams)
 
+        #if IOS7_TARGET || IOS8_TARGET
+        // The page's own width: an autoplay advance can land during landscape fullscreen, when
+        // iOS 8 reports a landscape screen. (iOS 8 build: put right on the way back upright.)
+        let w = scrollView?.bounds.width ?? UIScreen.main.bounds.width
+        #else
         let w = UIScreen.main.bounds.width
+        #endif
         let padding: CGFloat = 12
 
         var y = (videoContainer?.frame.maxY ?? floor(w * 9.0 / 16.0)) + 12
@@ -870,6 +885,9 @@ class VideoPlayerVC: UIViewController, UIActionSheetDelegate, UIAlertViewDelegat
         // double-transform it, so the rotate-to-fullscreen behavior is suppressed on iPad.
         if UIDevice.current.userInterfaceIdiom == .pad { return }
         #endif
+        #if IOS7_TARGET || IOS8_TARGET
+        if forcingRotation { return }
+        #endif
         guard sp.isActive(video.id) else { return }   // only while a video is loaded
         // Short (portrait) videos stay portrait — device rotation doesn't drive a
         // landscape fullscreen for them (fullscreen is entered only via the button).
@@ -892,6 +910,11 @@ class VideoPlayerVC: UIViewController, UIActionSheetDelegate, UIAlertViewDelegat
             if fsOverlay == nil {
                 enterFullscreen()
             } else {
+                #if IOS7_TARGET || IOS8_TARGET
+                // Both landscape sides are allowed while locked, so the interface turns over by
+                // itself; on iOS 8 the window turns with it, carrying the upright overlay.
+                if landscapeLocked && windowRotates { return }
+                #endif
                 // Already fullscreen — just re-orient to the new landscape side.
                 fsOverlay?.transform = CGAffineTransform(rotationAngle: angle)
             }
@@ -900,13 +923,74 @@ class VideoPlayerVC: UIViewController, UIActionSheetDelegate, UIAlertViewDelegat
         }
     }
 
+    #if IOS7_TARGET || IOS8_TARGET
+    // The iPad's window has always rotated by itself; this is for iPhone, which is portrait-locked
+    // everywhere else.
+    private var rotatesForFullscreen: Bool {
+        return UIDevice.current.userInterfaceIdiom == .phone
+    }
+
+    // iOS 8 turns the window itself: its bounds, and UIScreen.main.bounds, go landscape, so the
+    // overlay sits upright in it. iOS 7 keeps window coordinates portrait whatever the interface
+    // does, so there the overlay keeps its rotation transform, exactly as before. A runtime
+    // check, not the build flag: the iOS 7 IPA also installs on iOS 8-10.
+    private var windowRotates: Bool {
+        return (UIDevice.current.systemVersion as NSString).floatValue >= 8.0
+    }
+
+    // Turns the interface, not just the overlay, so the system's own UI faces the same way as
+    // the video. When the phone was turned, the device orientation already says so and UIKit only
+    // has to catch up. The buttons (fullscreen with the phone upright, exit with it sideways) have
+    // to set the device orientation first, through UIDevice's private setter. No animation: the
+    // overlay covers the turn, so it looks as it did before.
+    private func rotateInterface(landscape: Bool) {
+        landscapeLocked = landscape
+        let target: UIDeviceOrientation = !landscape ? .portrait
+            : (fsAngle < 0 ? .landscapeRight : .landscapeLeft)   // the side the overlay was set for
+        forcingRotation = true
+        UIView.setAnimationsEnabled(false)
+        if UIDevice.current.orientation != target {
+            UIDevice.current.setValue(target.rawValue, forKey: "orientation")
+        }
+        UIViewController.attemptRotationToDeviceOrientation()
+        UIView.setAnimationsEnabled(true)
+        forcingRotation = false
+    }
+
+    // The iOS 8 overlay follows the window's size, which can change after it is built (the turn
+    // landing late) or while it is up: put what it carries back in place.
+    private func layoutFullscreenContents() {
+        guard let overlay = fsOverlay else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if sp.layer.superlayer === overlay.layer { sp.layer.frame = overlay.bounds }
+        CATransaction.commit()
+        if let tap = tapCatcher, tap.superview === overlay { tap.frame = overlay.bounds }
+        if let bar = controlsView, bar.superview === overlay {
+            let barH: CGFloat = 40
+            bar.frame = CGRect(x: 0, y: overlay.bounds.height - barH, width: overlay.bounds.width, height: barH)
+            layoutControls(width: overlay.bounds.width)
+        }
+        layoutStatusViews(in: overlay, fullscreen: true)
+        layoutCaptionPlate()
+        if boostPill != nil { showBoostPill() }
+        // An open menu refits itself (AppMenu.layoutSubviews).
+    }
+    #endif
+
     #if IOS8_TARGET
     // iPad rotates its window natively; reflow the whole page to the new width. This whole
     // path is compiled ONLY into the iOS 8 build (-D IOS8_TARGET) — the iOS 6/7 build never
     // sees it, so iOS 6 behavior is provably untouched.
     override func viewWillTransition(to size: CGSize, with coordinator: UIViewControllerTransitionCoordinator) {
         super.viewWillTransition(to: size, with: coordinator)
-        guard UIDevice.current.userInterfaceIdiom == .pad, scrollView != nil else { return }
+        guard scrollView != nil else { return }
+        if UIDevice.current.userInterfaceIdiom != .pad {
+            // iPhone turns only for landscape fullscreen, where the overlay is all that shows.
+            // Back upright, re-lay the whole page: anything laid out while it was landscape (a
+            // related list landing, an autoplay advance) took the landscape width.
+            guard size.width < size.height else { return }
+        }
         // Reflow using the target `size` from the coordinator, NOT UIScreen.main.bounds —
         // the latter can still report the OLD (portrait) dimensions when read from inside
         // the transition/completion, leaving the page stuck at portrait width. Do it in
@@ -4360,11 +4444,22 @@ class VideoPlayerVC: UIViewController, UIActionSheetDelegate, UIAlertViewDelegat
         DownloadOptionsView.dismiss(ownedBy: self)
         let pLayer = sp.layer
 
+        #if IOS7_TARGET || IOS8_TARGET
+        // iPhone, landscape video: turn the interface itself (rotateInterface). First, so that on
+        // iOS 8 the window is already landscape when the overlay is sized to it below.
+        let realLandscape = rotatesForFullscreen && !sp.isPortraitVideo
+        if realLandscape { rotateInterface(landscape: true) }
+        #endif
+
         // The app is portrait-locked, so UIScreen.main.bounds is always the portrait
         // (320x568) frame. The overlay is sized to landscape (dims swapped) and rotated
         // to fill the screen — this is what makes the controls span the full width.
         let screen = UIScreen.main.bounds
+        #if IOS7_TARGET || IOS8_TARGET
+        let overlay = FullscreenOverlay()
+        #else
         let overlay = UIView()
+        #endif
         overlay.backgroundColor = .black
         #if IOS8_TARGET
         if UIDevice.current.userInterfaceIdiom == .pad {
@@ -4392,6 +4487,16 @@ class VideoPlayerVC: UIViewController, UIActionSheetDelegate, UIAlertViewDelegat
             overlay.bounds = CGRect(x: 0, y: 0, width: screen.height, height: screen.width)
             overlay.center = CGPoint(x: screen.midX, y: screen.midY)
             overlay.transform = CGAffineTransform(rotationAngle: fsAngle)
+        }
+        #endif
+        #if IOS7_TARGET || IOS8_TARGET
+        if realLandscape && windowRotates {
+            // iOS 8: the window itself is landscape now, so the overlay just fills it, upright,
+            // and follows it should its size change while up (see layoutFullscreenContents).
+            overlay.transform = .identity
+            overlay.frame = window.bounds
+            overlay.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            overlay.onResize = { [weak self] in self?.layoutFullscreenContents() }
         }
         #endif
         window.addSubview(overlay)
@@ -4449,6 +4554,11 @@ class VideoPlayerVC: UIViewController, UIActionSheetDelegate, UIAlertViewDelegat
 
     private func exitFullscreen() {
         guard let overlay = fsOverlay else { return }
+        #if IOS7_TARGET || IOS8_TARGET
+        // Back to portrait first, while the overlay still covers the turn: the status bar then
+        // comes back upright, and the page is portrait again before the video returns to it.
+        if landscapeLocked { rotateInterface(landscape: false) }
+        #endif
         setFSStatusBar(hidden: false)
         let pLayer = sp.layer
         if let container = videoContainer {
@@ -4509,6 +4619,23 @@ private class BlockTarget: NSObject {
     init(_ block: @escaping () -> Void) { self.block = block }
     @objc func fire() { block() }
 }
+
+#if IOS7_TARGET || IOS8_TARGET
+// The fullscreen overlay. Behaves as a plain view unless onResize is set — only on iOS 8+ iPhone,
+// where it sits upright in a window that turns, and has to re-place what it carries whenever
+// its size changes.
+private class FullscreenOverlay: UIView {
+    var onResize: (() -> Void)?
+    private var laidOutSize = CGSize.zero
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        guard bounds.size != laidOutSize else { return }
+        laidOutSize = bounds.size
+        onResize?()
+    }
+}
+#endif
 
 // MARK: - Double-tap seek view
 

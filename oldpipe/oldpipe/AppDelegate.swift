@@ -317,6 +317,20 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
         return true
     }
 
+    #if IOS8_TARGET || IOS7_TARGET
+    // iPhone landscape fullscreen turns the interface for real (VideoPlayerVC.rotateInterface),
+    // so what the system draws itself — Notification/Control Center, the volume HUD, alerts,
+    // banners — is landscape with the video instead of portrait under a turned overlay. The
+    // Info.plist stays portrait-only on iPhone (it decides the launch); this only widens what the
+    // app MAY do, and the nav delegate below narrows it again page by page: every page is
+    // portrait, except the video page while its fullscreen is landscape. iPad: all four, as the
+    // plist already says.
+    func application(_ application: UIApplication,
+                     supportedInterfaceOrientationsFor window: UIWindow?) -> UIInterfaceOrientationMask {
+        return UIDevice.current.userInterfaceIdiom == .pad ? .all : .allButUpsideDown
+    }
+    #endif
+
     #if IOS5_TARGET
     // Emulator test hook. Only the iOS 5 build registers the oldpipe:// scheme (build-ios5.sh),
     // so `uiopen oldpipe://history/0` over SSH opens History's newest video the way a tap
@@ -544,6 +558,18 @@ extension AppDelegate: UINavigationControllerDelegate {
                               willShow viewController: UIViewController, animated: Bool) {
         viewController.edgesForExtendedLayout = []
         viewController.extendedLayoutIncludesOpaqueBars = false
+    }
+
+    // Which way the app may face right now (iOS 7+, hence this block). A navigation controller
+    // does not ask its top page by itself, so this is the one place that decides: on iPhone,
+    // portrait everywhere, landscape only for the video page's landscape fullscreen.
+    func navigationControllerSupportedInterfaceOrientations(
+        _ navigationController: UINavigationController) -> UIInterfaceOrientationMask {
+        if UIDevice.current.userInterfaceIdiom == .pad { return .all }
+        if let page = navigationController.topViewController as? VideoPlayerVC, page.landscapeLocked {
+            return .landscape
+        }
+        return .portrait
     }
 }
 #endif
