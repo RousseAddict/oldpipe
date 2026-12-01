@@ -116,13 +116,13 @@ class VideoPlayer {
     // The next video could not be resolved, so nothing was loaded and the queue is back where
     // it was. Set by the frontmost VideoPlayerVC, like onAdvance.
     var onAdvanceFailed: (() -> Void)?
-    private var advanceWaitTimer: Timer?
+    private var advanceWait: ReadyPoll?
 
     // True while the player is starting a video on its own — a queue advance or a recovery
     // reload — and waiting for it to become ready (waitForReadyThenPlay). onStartSettled fires
     // when that wait ends, played or given up; it is set by the frontmost VideoPlayerVC, which
     // holds its related-videos request back meanwhile (see its loadRelatedIfIdle).
-    var isStarting: Bool { return advanceWaitTimer != nil }
+    var isStarting: Bool { return advanceWait != nil }
     var onStartSettled: (() -> Void)?
 
     // MARK: - End of video (replay)
@@ -157,7 +157,7 @@ class VideoPlayer {
     func clearQueue() {
         queue = []
         queueIndex = 0
-        advanceWaitTimer?.invalidate(); advanceWaitTimer = nil
+        advanceWait?.cancel(); advanceWait = nil
     }
 
     // The video queued after `videoId`, when `videoId` is the queue's current entry.
@@ -960,24 +960,18 @@ class VideoPlayer {
     private func waitForReadyThenPlay(maxTicks: Int = 80,
                                       onReady: (() -> Void)? = nil,
                                       onFail: (() -> Void)? = nil) {
-        advanceWaitTimer?.invalidate()
-        var count = 0
-        let t = Timer(timeInterval: 0.25, target: TickProxy { [weak self] in
+        advanceWait?.cancel()
+        advanceWait = ReadyPoll(maxTicks: maxTicks) { [weak self] outcome in
             guard let self = self else { return }
-            count += 1
-            if self.isReady {
-                self.advanceWaitTimer?.invalidate(); self.advanceWaitTimer = nil
+            self.advanceWait = nil
+            if outcome == .ready {
                 self.applyResumeAndPlay()
                 onReady?()
-                self.onStartSettled?()
-            } else if self.isFailed || count > maxTicks {
-                self.advanceWaitTimer?.invalidate(); self.advanceWaitTimer = nil
+            } else {
                 onFail?()
-                self.onStartSettled?()
             }
-        }, selector: #selector(TickProxy.fire), userInfo: nil, repeats: true)
-        RunLoop.main.add(t, forMode: .common)
-        advanceWaitTimer = t
+            self.onStartSettled?()
+        }
     }
 
     func setArtwork(_ img: UIImage?) {
@@ -1097,13 +1091,34 @@ class VideoPlayer {
         info[MPNowPlayingInfoPropertyPlaybackRate] = (player?.rate ?? 0)
         if let img = artwork { info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(image: img) }
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+        noteNowPlayingSent(position: currentSeconds, rate: player?.rate ?? 0)
+    }
+
+    // What the lock screen was last told. It runs its own clock from there (elapsed time plus
+    // the rate, iOS 5+), so the tick only has to correct it when the two part: the rate changed
+    // (a stall, a speed pick the item refused) or the position drifted (a seek, a slow buffer).
+    // It used to resend the whole dictionary, artwork included, every second, paused or not —
+    // a system round trip per second that a single-core iPhone 4 pays for in app time.
+    private var npSentPosition: Double = 0
+    private var npSentRate: Float = 0
+    private var npSentAt: TimeInterval = 0
+
+    private func noteNowPlayingSent(position: Double, rate: Float) {
+        npSentPosition = position
+        npSentRate = rate
+        npSentAt = ProcessInfo.processInfo.systemUptime
     }
 
     private func refreshNowPlayingElapsed() {
+        let rate = player?.rate ?? 0
+        let cur = currentSeconds
+        let predicted = npSentPosition + (ProcessInfo.processInfo.systemUptime - npSentAt) * Double(npSentRate)
+        guard rate != npSentRate || abs(cur - predicted) > 1.5 else { return }
         guard var info = MPNowPlayingInfoCenter.default().nowPlayingInfo else { return }
-        info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = currentSeconds
-        info[MPNowPlayingInfoPropertyPlaybackRate] = (player?.rate ?? 0)
+        info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = cur
+        info[MPNowPlayingInfoPropertyPlaybackRate] = rate
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+        noteNowPlayingSent(position: cur, rate: rate)
     }
 
     // MARK: - Remote control (forwarded from PlayerWindow / AppDelegate)
@@ -1125,4 +1140,74 @@ private class TickProxy: NSObject {
     let block: () -> Void
     init(_ b: @escaping () -> Void) { block = b }
     @objc func fire() { block() }
+}
+
+// MARK: - ReadyPoll
+// Waits for the shared player's new item to turn ready or failed — the one wait behind every
+// start: a page's play tap (VideoPlayerVC), a Short (ShortsPlayerVC), a queue advance or a
+// recovery (VideoPlayer). A 0.25 s poll left an item that was already ready sitting paused
+// until the next tick, 1/8 s on average before the first frame of every start. So the first
+// two seconds, when most items turn ready, are checked at 20 Hz; then the caller's interval
+// takes over. Only `status` is read: it is all iOS 5 can be asked of an item still loading.
+//
+// The budget is maxTicks × interval of POLL time, counted per tick rather than by the clock,
+// so a main thread too busy to tick stretches it exactly as the old tick counters did.
+// Main thread only. The owner keeps it; dropping it stops the timer.
+final class ReadyPoll {
+    enum Outcome { case ready, failed, timedOut }
+
+    private static let fastStep: TimeInterval = 0.05
+    private static let fastWindow: TimeInterval = 2.0
+
+    private let interval: TimeInterval
+    private let budget: TimeInterval
+    private var spent: TimeInterval = 0
+    private var timer: Timer?
+    private var onDone: ((Outcome) -> Void)?
+
+    init(maxTicks: Int, interval: TimeInterval = 0.25, onDone: @escaping (Outcome) -> Void) {
+        self.interval = interval
+        self.budget = Double(maxTicks) * interval
+        self.onDone = onDone
+        arm(min(ReadyPoll.fastStep, interval))
+    }
+
+    deinit { timer?.invalidate() }
+
+    // Stops without reporting.
+    func cancel() {
+        timer?.invalidate()
+        timer = nil
+        onDone = nil
+    }
+
+    private func arm(_ step: TimeInterval) {
+        timer?.invalidate()
+        let t = Timer(timeInterval: step, target: TickProxy { [weak self] in self?.fire(step) },
+                      selector: #selector(TickProxy.fire), userInfo: nil, repeats: true)
+        RunLoop.main.add(t, forMode: .common)
+        timer = t
+    }
+
+    private func fire(_ step: TimeInterval) {
+        spent += step
+        let sp = VideoPlayer.shared
+        let outcome: Outcome?
+        if sp.isReady {
+            outcome = .ready
+        } else if sp.isFailed {
+            outcome = .failed
+        } else if spent > budget {
+            outcome = .timedOut
+        } else {
+            outcome = nil
+        }
+        if let o = outcome {
+            let done = onDone
+            cancel()
+            done?(o)
+        } else if step < interval, spent >= ReadyPoll.fastWindow {
+            arm(interval)
+        }
+    }
 }

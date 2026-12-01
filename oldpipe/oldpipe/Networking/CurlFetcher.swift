@@ -24,6 +24,12 @@ private let curlProgressCallback: @convention(c) (UnsafeMutableRawPointer?, Int6
     if box.shouldAbort() { return 1 }   // non-zero makes libcurl abort the transfer
     guard dltotal > 0, box.progressHandler != nil else { return 0 }
     let progress = Float(dlnow) / Float(dltotal)
+    // libcurl lands here on every pass of its transfer loop — many times a second on Wi-Fi —
+    // and each hop to main is a wakeup the UI pays for while the user scrolls. Every screen
+    // shows a whole percent, so only a new one is sent: at most ~100 per download.
+    let pct = Int(progress * 100)
+    guard pct != box.lastSentPercent else { return 0 }
+    box.lastSentPercent = pct
     AppQueue.main.async { box.progressHandler?(progress) }
     return 0
 }
@@ -33,6 +39,7 @@ private class CurlDownloadBox {
     var bytesReceived: Int64 = 0
     var progressHandler: ((Float) -> Void)?
     var shouldAbort: () -> Bool = { false }
+    var lastSentPercent = -1   // touched only by the progress callback, on the transfer's thread
 }
 
 // MARK: - Ranged GET

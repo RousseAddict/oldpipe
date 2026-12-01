@@ -21,7 +21,7 @@ class ShortsPlayerVC: UIViewController, UIScrollViewDelegate {
     private var pageH: CGFloat = 0
 
     private var didSetup = false
-    private var readyTimer: Timer?
+    private var readyPoll: ReadyPoll?
 
     // Prefetch cache (option A): the *network* part of resolving the next short (the slow
     // innertube getStreams call) is done ahead of time and cached here by video id. It stores
@@ -67,7 +67,7 @@ class ShortsPlayerVC: UIViewController, UIScrollViewDelegate {
         super.viewWillDisappear(animated)
         navigationController?.setNavigationBarHidden(false, animated: animated)
         sp.onAdvance = nil
-        readyTimer?.invalidate(); readyTimer = nil
+        readyPoll?.cancel(); readyPoll = nil
         // Decision E: stop playback when leaving the shorts player.
         sp.stop()
         // Restore the default gravity so a subsequently opened normal video isn't cropped.
@@ -210,23 +210,15 @@ class ShortsPlayerVC: UIViewController, UIScrollViewDelegate {
         }
     }
 
-    // VC-side readiness poll for a user-initiated load (mirrors VideoPlayer.waitForReadyThenPlay,
-    // which the singleton uses for auto-advance). 0.25s ticks, 20s ceiling.
+    // VC-side readiness poll for a user-initiated load (the same ReadyPoll VideoPlayer uses for
+    // auto-advance): 20 Hz for the first two seconds, then 0.25 s ticks, 20 s ceiling.
     private func pollUntilReady() {
-        readyTimer?.invalidate()
-        var count = 0
-        let t = Timer(timeInterval: 0.25, target: ShortsTickProxy { [weak self] in
+        readyPoll?.cancel()
+        readyPoll = ReadyPoll(maxTicks: 80) { [weak self] outcome in
             guard let self = self else { return }
-            count += 1
-            if self.sp.isReady {
-                self.readyTimer?.invalidate(); self.readyTimer = nil
-                self.sp.applyResumeAndPlay()
-            } else if self.sp.isFailed || count > 80 {
-                self.readyTimer?.invalidate(); self.readyTimer = nil
-            }
-        }, selector: #selector(ShortsTickProxy.fire), userInfo: nil, repeats: true)
-        RunLoop.main.add(t, forMode: .common)
-        readyTimer = t
+            self.readyPoll = nil
+            if outcome == .ready { self.sp.applyResumeAndPlay() }
+        }
     }
 
     // Re-parent the shared AVPlayerLayer into the given page's player container (adding a
@@ -393,11 +385,4 @@ private class ShortTapView: UIView {
         guard let t = touches.first, t.tapCount >= 1 else { return }
         onTap?()
     }
-}
-
-// Timer target wrapper so the repeating readiness Timer doesn't retain the VC via a selector.
-private class ShortsTickProxy: NSObject {
-    let block: () -> Void
-    init(_ b: @escaping () -> Void) { block = b }
-    @objc func fire() { block() }
 }

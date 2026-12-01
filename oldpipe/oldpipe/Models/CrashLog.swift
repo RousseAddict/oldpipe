@@ -55,14 +55,19 @@ enum CrashLog {
     // Always on, by design: no toggle. The cost is a handful of writes per launch, and
     // the entire value is that it works on a device we cannot reach.
     static func mark(_ stage: String) {
-        append("[\(formatter.string(from: Date()))] \(stage)\n")
+        append("[\(formatter.string(from: Date()))] \(stage)\n", flush: false)
     }
 
-    private static func append(_ line: String) {
+    // write(2) is unbuffered: once it returns, the bytes belong to the kernel and reach the
+    // file whatever happens to the process next — a crash, an abort, a watchdog or jetsam kill.
+    // fsync only adds survival of a power cut or a kernel panic, and it cost a wait on the
+    // flash for every breadcrumb, on the main thread: three per return to Home and one per
+    // feed rebuild (every 0.3 s while subscriptions load). Only the fatal report still pays it.
+    private static func append(_ line: String, flush: Bool) {
         let fd = open(currentPath, O_WRONLY | O_APPEND | O_CREAT, 0o644)
         guard fd >= 0 else { return }
         _ = line.withCString { p in Darwin.write(fd, p, strlen(p)) }
-        fsync(fd)                 // the point of the whole type — unflushed == lost
+        if flush { fsync(fd) }
         close(fd)
     }
 
@@ -77,7 +82,7 @@ enum CrashLog {
         out += "reason: \(ex.reason ?? "(none)")\n"
         out += ex.callStackSymbols.joined(separator: "\n")
         out += "\n"
-        append(out)
+        append(out, flush: true)
     }
 
     // MARK: Export

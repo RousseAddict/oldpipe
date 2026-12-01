@@ -120,8 +120,17 @@ class DownloadsVC: UIViewController, UITableViewDataSource, UITableViewDelegate 
         qualityText.removeAll()
         incomplete = snap.incomplete
         playedFrac.removeAll()
+        // Sizes come from DownloadManager's cache. One it does not have yet (a download that
+        // just finished, the first visit after an update) is measured off the main thread and
+        // fills its row in when it arrives. A running download's row shows its percentage, not
+        // a size, so it is not measured.
+        var unsized: [String] = []
         for v in videos {
-            sizeText[v.id] = DownloadManager.fileSizeText(for: v.id)
+            if let b = DownloadManager.cachedSize(for: v.id) {
+                sizeText[v.id] = DownloadManager.sizeText(bytes: b)
+            } else if !DownloadManager.isDownloading(v.id) {
+                unsized.append(v.id)
+            }
             qualityText[v.id] = snap.quality[v.id] ?? ""
             if snap.watched.contains(v.id) {
                 playedFrac[v.id] = 1   // fully played → full bar (resume position is cleared)
@@ -136,6 +145,26 @@ class DownloadsVC: UIViewController, UITableViewDataSource, UITableViewDelegate 
         shownState = currentRowState()
         updateEmpty()
         tableView.reloadData()
+        if !unsized.isEmpty {
+            DownloadManager.measureSizes(unsized) { [weak self] sizes in self?.showSizes(sizes) }
+        }
+    }
+
+    // Measured sizes, into the rows still listing those videos.
+    private func showSizes(_ sizes: [String: Int64]) {
+        var changed = Set<String>()
+        for (id, b) in sizes where videos.contains(where: { $0.id == id }) {
+            let text = DownloadManager.sizeText(bytes: b)
+            if sizeText[id] != text { sizeText[id] = text; changed.insert(id) }
+        }
+        guard !changed.isEmpty else { return }
+        for path in tableView.indexPathsForVisibleRows ?? [] where path.row < videos.count {
+            let video = videos[path.row]
+            guard changed.contains(video.id),
+                  let cell = tableView.cellForRow(at: path) as? DownloadCell else { continue }
+            applyStatus(to: cell, for: video)
+            cell.setNeedsLayout()
+        }
     }
 
     // The empty screen, and Edit only while there is something to delete.

@@ -125,6 +125,7 @@ class DownloadManager {
         }
         list.insert(dict, at: 0)
         UserDefaults.standard.set(list, forKey: defaultsKey)
+        forgetSize(video.id)   // starting, finishing or failing changes what is on disk
         UserDefaults.standard.synchronize()
     }
 
@@ -146,6 +147,7 @@ class DownloadManager {
         var list = rawList()
         list.removeAll { ($0["id"] as? String) == videoId }
         UserDefaults.standard.set(list, forKey: defaultsKey)
+        forgetSize(videoId)
         clearPosition(for: videoId)
         clearWatched(videoId)
         UserDefaults.standard.synchronize()
@@ -331,6 +333,9 @@ class DownloadManager {
         UserDefaults.standard.removeObject(forKey: defaultsKey)
         UserDefaults.standard.removeObject(forKey: positionsKey)
         UserDefaults.standard.removeObject(forKey: watchedKey)
+        UserDefaults.standard.removeObject(forKey: sizesKey)
+        sizeCache = [:]
+        sizeEpoch += 1
         UserDefaults.standard.synchronize()
     }
 
@@ -383,12 +388,76 @@ class DownloadManager {
     }
 
     // Human-readable size on disk, e.g. "11.4 MB". For an HLS bundle this sums every segment,
-    // so it stays meaningful while a download is still filling the directory. DownloadsVC
-    // precomputes it once per reload rather than per cell (it walks the directory).
+    // so it stays meaningful while a download is still filling the directory. Served from the
+    // size cache when it can be (see below); measured on the spot otherwise. Main thread.
     static func fileSizeText(for videoId: String) -> String {
-        let bytes = Double(diskBytes(for: videoId))
+        if let b = cachedSize(for: videoId) { return sizeText(bytes: b) }
+        let b = diskBytes(for: videoId)
+        if inFlight[videoId] == nil { remember(b, for: videoId) }
+        return sizeText(bytes: b)
+    }
+
+    static func sizeText(bytes: Int64) -> String {
         guard bytes > 0 else { return "" }
-        return String(format: "%.1f MB", bytes / (1024.0 * 1024.0))
+        return String(format: "%.1f MB", Double(bytes) / (1024.0 * 1024.0))
+    }
+
+    // MARK: - Size cache
+    //
+    // Sizing an HLS download stats every one of its segment files — about 240 for 20 minutes
+    // at 720p — and DownloadsVC did it for every row, on the main thread, on every appear: with
+    // a few long downloads, a freeze of a second or more on an iPhone 4S. Nothing writes into a
+    // download that is not in flight, so its size is measured once and kept, across launches
+    // (`download_sizes`). store() — a download starting, finishing or failing — and remove()
+    // forget an entry; an in-flight download is never cached. Main thread only.
+    private static let sizesKey = "download_sizes"
+    private static var sizeCache: [String: Int64] = {
+        var out: [String: Int64] = [:]
+        // NSNumber-boxed: a direct `as? Int64` returns nil on the 5.1.5 runtime (iOS 6).
+        for (id, v) in UserDefaults.standard.dictionary(forKey: sizesKey) ?? [:] {
+            if let n = (v as? NSNumber)?.int64Value { out[id] = n }
+        }
+        return out
+    }()
+    // Bumped by every forget, so a measurement that started before one is not cached after it.
+    private static var sizeEpoch = 0
+    private static let sizeQueue = AppQueue(label: "com.oldpipe.dlsize")
+
+    static func cachedSize(for videoId: String) -> Int64? {
+        return inFlight[videoId] == nil ? sizeCache[videoId] : nil
+    }
+
+    private static func remember(_ bytes: Int64, for videoId: String) {
+        sizeCache[videoId] = bytes
+        saveSizes()
+    }
+
+    private static func forgetSize(_ videoId: String) {
+        sizeEpoch += 1
+        guard sizeCache.removeValue(forKey: videoId) != nil else { return }
+        saveSizes()
+    }
+
+    private static func saveSizes() {
+        var d: [String: NSNumber] = [:]
+        for (id, b) in sizeCache { d[id] = NSNumber(value: b) }
+        UserDefaults.standard.set(d, forKey: sizesKey)
+    }
+
+    // Measures these downloads off the main thread; the completion gets every size, on main.
+    static func measureSizes(_ videoIds: [String], completion: @escaping ([String: Int64]) -> Void) {
+        let epoch = sizeEpoch
+        sizeQueue.async {
+            var sizes: [String: Int64] = [:]
+            for id in videoIds { sizes[id] = diskBytes(for: id) }
+            AppQueue.main.async {
+                if epoch == sizeEpoch {
+                    for (id, b) in sizes where inFlight[id] == nil { sizeCache[id] = b }
+                    saveSizes()
+                }
+                completion(sizes)
+            }
+        }
     }
 
     // Bytes on disk for whichever shape this download is (0 = nothing there).

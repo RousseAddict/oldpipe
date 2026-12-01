@@ -82,6 +82,7 @@ class MiniPlayerBar: UIView {
     // Whether the labels currently describe a cast rather than local playback.
     private var shownCast = false
     private var pollTimer: Timer?
+    private var shownPlayImage = "play"   // what playPauseBtn shows (set at setup)
 
     // iPad only (nil on an iPhone). The card lives in the window, not in the bar, so the page
     // beside it keeps its touches; it is built the first time the video floats.
@@ -252,6 +253,9 @@ class MiniPlayerBar: UIView {
     }
 
     private func poll() {
+        // Nothing here is on screen in the background, and background audio keeps the app (and
+        // this timer) running for as long as it plays. The first tick after the return catches up.
+        if UIApplication.shared.applicationState == .background { return }
         let sp = VideoPlayer.shared
         let top = navProvider?()?.topViewController
         let cast = CastController.shared
@@ -284,12 +288,24 @@ class MiniPlayerBar: UIView {
         takeVideoIfFree()
 
         // A finished video shows the replay arrow: play starts it over (VideoPlayer.play).
-        playPauseBtn.setImage(UIImage(named: sp.isPlaying ? "pause" : (sp.isFinished ? "replay" : "play")),
-                              for: .normal)
+        showPlayImage(sp.isPlaying ? "pause" : (sp.isFinished ? "replay" : "play"))
 
         let dur = sp.durationSeconds
-        let frac = dur > 0 ? CGFloat(sp.currentSeconds / dur) : 0
-        progressLine.frame = CGRect(x: 0, y: 0, width: bounds.width * max(0, min(1, frac)), height: 2)
+        showProgress(dur > 0 ? CGFloat(sp.currentSeconds / dur) : 0)
+    }
+
+    // Both only on change: the same image set again still lays the button out, and a paused
+    // or finished video would redo it twice a second for as long as it sits in the bar.
+    private func showPlayImage(_ name: String) {
+        guard name != shownPlayImage else { return }
+        shownPlayImage = name
+        playPauseBtn.setImage(UIImage(named: name), for: .normal)
+    }
+
+    private func showProgress(_ frac: CGFloat) {
+        let w = floor(bounds.width * max(0, min(1, frac)))
+        guard w != progressLine.frame.width else { return }
+        progressLine.frame = CGRect(x: 0, y: 0, width: w, height: 2)
     }
 
     // MARK: - The live video
@@ -632,10 +648,8 @@ class MiniPlayerBar: UIView {
         let status = cast.statusText
         if channelLabel.text != status { channelLabel.text = status }
 
-        playPauseBtn.setImage(UIImage(named: cast.isPlaying ? "pause" : "play"), for: .normal)
-
-        let frac = cast.duration > 0 ? CGFloat(cast.position / cast.duration) : 0
-        progressLine.frame = CGRect(x: 0, y: 0, width: bounds.width * max(0, min(1, frac)), height: 2)
+        showPlayImage(cast.isPlaying ? "pause" : "play")
+        showProgress(cast.duration > 0 ? CGFloat(cast.position / cast.duration) : 0)
     }
 
     // MARK: - Actions

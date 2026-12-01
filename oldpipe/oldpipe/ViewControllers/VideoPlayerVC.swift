@@ -22,6 +22,7 @@ class VideoPlayerVC: UIViewController, UIActionSheetDelegate, UIAlertViewDelegat
     private var playWhenStreamsLoad = false
     // True while pollUntilReady waits for a play attempt to become ready or fail.
     private var playAttemptPending = false
+    private var readyPoll: ReadyPoll?
     // Set when an attempt failed hard (AVPlayerItem.status == .failed), which usually means
     // the resolved URL itself is bad (expired signature, unplayable format), or when the
     // response had nothing to play (often a dropped connection). The next play tap then
@@ -151,6 +152,8 @@ class VideoPlayerVC: UIViewController, UIActionSheetDelegate, UIAlertViewDelegat
     // every comment row. Its contents are rebuilt only when the data behind them changed.
     private var tabContainer: UIView?
     private var tabContentDirty = true
+    private var tabKeep = Set<ObjectIdentifier>()   // rows the current tab build placed (attachRow)
+    private var tabLastRow: UIView?                 // the row attachRow placed last, during a build
     private var tabContentWidth: CGFloat = 0
 
     // Bumped whenever this VC swaps to a different video (playlist auto-advance). Every
@@ -454,7 +457,7 @@ class VideoPlayerVC: UIViewController, UIActionSheetDelegate, UIAlertViewDelegat
         }
         NotificationCenter.default.removeObserver(self)
         UIDevice.current.endGeneratingDeviceOrientationNotifications()
-        if let t = objc_getAssociatedObject(self, &timerKey) as? Timer { t.invalidate() }
+        readyPoll?.cancel(); readyPoll = nil
         playAttemptPending = false   // that poll will never report back
         if let t = objc_getAssociatedObject(self, &progressTimerKey) as? Timer { t.invalidate() }
         if let t = objc_getAssociatedObject(self, &downloadPollKey) as? Timer { t.invalidate() }
@@ -862,7 +865,7 @@ class VideoPlayerVC: UIViewController, UIActionSheetDelegate, UIAlertViewDelegat
 
     // Stops this page's own play attempt (tryStream / startPlayback) from reporting back.
     private func cancelPlayAttempt() {
-        if let t = objc_getAssociatedObject(self, &timerKey) as? Timer { t.invalidate() }
+        readyPoll?.cancel(); readyPoll = nil
         playAttemptPending = false
     }
 
@@ -1695,8 +1698,18 @@ class VideoPlayerVC: UIViewController, UIActionSheetDelegate, UIAlertViewDelegat
         }
         if tabContentDirty {
             UIMenuController.shared.setMenuVisible(false, animated: false)
-            for v in container.subviews { v.removeFromSuperview() }
+            // Rows reused from the two caches stay on the page and are only moved (attachRow);
+            // whatever this build does not place again — the old tab strip, placeholders and
+            // buttons, rows a cache let go — comes off afterwards. Taking every row off and
+            // adding it back cost a window move per view, twice per Load more tap, and grew
+            // with the list.
+            let before = container.subviews
+            tabKeep.removeAll(keepingCapacity: true)
+            tabLastRow = nil
             let h = buildTabContent(width: w, into: container)
+            for v in before where !tabKeep.contains(ObjectIdentifier(v)) { v.removeFromSuperview() }
+            tabKeep.removeAll()
+            tabLastRow = nil
             container.frame = CGRect(x: 0, y: startY, width: w, height: h)
             tabContentDirty = false
         } else {
@@ -1773,7 +1786,7 @@ class VideoPlayerVC: UIViewController, UIActionSheetDelegate, UIAlertViewDelegat
                 relatedRowCache[i] = (id: v.id, row: row)
             }
             row.frame = CGRect(x: 0, y: y, width: w, height: 80)
-            sv.addSubview(row)
+            attachRow(row, to: sv)
             y += 80
         }
 
@@ -1946,13 +1959,13 @@ class VideoPlayerVC: UIViewController, UIActionSheetDelegate, UIAlertViewDelegat
         for (i, c) in comments.enumerated() {
             let row = commentRow(c, key: "\(i)", width: w, topLevelIndex: i)
             row.frame = CGRect(x: 0, y: y, width: w, height: row.frame.height)
-            sv.addSubview(row)
+            attachRow(row, to: sv)
             y += row.frame.height
 
             for (j, r) in (expandedReplies[c.id] ?? []).enumerated() {
                 let rr = commentRow(r, key: "\(i).\(j)", width: w, topLevelIndex: nil)
                 rr.frame = CGRect(x: 0, y: y, width: w, height: rr.frame.height)
-                sv.addSubview(rr)
+                attachRow(rr, to: sv)
                 y += rr.frame.height
             }
             switch replyStates[c.id] {
@@ -1980,6 +1993,18 @@ class VideoPlayerVC: UIViewController, UIActionSheetDelegate, UIAlertViewDelegat
                               action: #selector(loadMoreCommentsTapped))
         }
         return y
+    }
+
+    // A cached row, kept on the page if it is already there (see layoutTabSection). A new one
+    // goes in right after the row above it, so the rows keep their screen order among the
+    // container's subviews — what anything walking them in order sees (VoiceOver, the iOS 5
+    // test hooks' "n-th button"). Appended, an expanded thread's rebuilt row would come last.
+    private func attachRow(_ row: UIView, to sv: UIView) {
+        tabKeep.insert(ObjectIdentifier(row))
+        if row.superview !== sv {
+            if let prev = tabLastRow { sv.insertSubview(row, aboveSubview: prev) } else { sv.insertSubview(row, at: 0) }
+        }
+        tabLastRow = row
     }
 
     private func addWideButton(_ title: String, startY: CGFloat, width w: CGFloat,
@@ -4337,28 +4362,18 @@ class VideoPlayerVC: UIViewController, UIActionSheetDelegate, UIAlertViewDelegat
     // Poll the singleton's item status; fire onReady when ready, onFail on failure/timeout.
     // onFail's flag separates the two: true = ran out of ticks while still loading (the item
     // may simply be slow), false = AVPlayerItem reported .failed (the URL itself is bad).
+    // ReadyPoll (VideoPlayer.swift) checks at 20 Hz for the first two seconds, so a ready item
+    // starts at once instead of waiting out a 0.25 s tick.
     private func pollUntilReady(maxTicks: Int, interval: TimeInterval,
                                 onReady: @escaping () -> Void, onFail: @escaping (Bool) -> Void) {
-        if let t = objc_getAssociatedObject(self, &timerKey) as? Timer { t.invalidate() }
-        var count = 0
-        let timer = Timer(timeInterval: interval, target: BlockTarget { [weak self] in
+        readyPoll?.cancel()
+        readyPoll = ReadyPoll(maxTicks: maxTicks, interval: interval) { [weak self] outcome in
             guard let self = self else { return }
-            count += 1
-            if self.sp.isReady {
-                if let t = objc_getAssociatedObject(self, &timerKey) as? Timer { t.invalidate() }
-                self.playAttemptPending = false
-                onReady()
-                self.loadRelatedIfIdle()
-            } else if self.sp.isFailed || count > maxTicks {
-                let timedOut = !self.sp.isFailed
-                if let t = objc_getAssociatedObject(self, &timerKey) as? Timer { t.invalidate() }
-                self.playAttemptPending = false
-                onFail(timedOut)
-                self.loadRelatedIfIdle()
-            }
-        }, selector: #selector(BlockTarget.fire), userInfo: nil, repeats: true)
-        RunLoop.main.add(timer, forMode: .common)
-        objc_setAssociatedObject(self, &timerKey, timer, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+            self.readyPoll = nil
+            self.playAttemptPending = false
+            if outcome == .ready { onReady() } else { onFail(outcome == .timedOut) }
+            self.loadRelatedIfIdle()
+        }
         playAttemptPending = true
     }
 
@@ -4606,7 +4621,6 @@ class VideoPlayerVC: UIViewController, UIActionSheetDelegate, UIAlertViewDelegat
 
 // MARK: - Timer helper (avoids retain cycles with closures on iOS 6)
 
-private var timerKey = "timerKey"
 private var progressTimerKey = "progressTimerKey"
 private var downloadPollKey = "downloadPollKey"
 private var photoPollKey = "photoPollKey"
