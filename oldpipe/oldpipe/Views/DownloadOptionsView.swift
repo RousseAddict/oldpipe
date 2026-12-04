@@ -56,15 +56,8 @@ final class DownloadOptionsView: UIView {
     // The picker up right now, if any. (Also how the iOS 5 build's press/ hook finds it.)
     private(set) static weak var current: DownloadOptionsView?
 
-    // AppMenu's measures, so the two read as one.
-    private static let rowH: CGFloat = 40
-    private static let headerH: CGFloat = 26
-    private static let titleH: CGFloat = 34
-    private static let footH: CGFloat = 44
-    private static let margin: CGFloat = 12
-    private static let maxWidth: CGFloat = 320
-    private static let markW: CGFloat = 28
-    private static let detailW: CGFloat = 90
+    // AppMenu's measures (MenuStyle, bigger on an iPad), so the two read as one.
+    private static let style = MenuStyle.current
     private static let lineColor = UIColor(white: 1, alpha: 0.12)
     private static let footLineColor = UIColor(white: 1, alpha: 0.25)
     private static let rowHighlight = UIColor(white: 1, alpha: 0.14)
@@ -187,13 +180,14 @@ final class DownloadOptionsView: UIView {
 
         // Opaque, as AppMenu: the page's text must not show through behind the rows.
         panel.backgroundColor = UIColor(white: 0.12, alpha: 1)
-        panel.layer.cornerRadius = 10
+        let s = DownloadOptionsView.style
+        panel.layer.cornerRadius = s.cornerRadius
         addSubview(panel)
 
         titleLabel.text = title
         titleLabel.textColor = UIColor(white: 0.6, alpha: 1)
         titleLabel.backgroundColor = .clear
-        titleLabel.font = UIFont.boldSystemFont(ofSize: 13)
+        titleLabel.font = UIFont.boldSystemFont(ofSize: s.titleFont)
         titleLabel.textAlignment = .center
         panel.addSubview(titleLabel)
 
@@ -212,26 +206,27 @@ final class DownloadOptionsView: UIView {
         cancelBtn.setTitle("Cancel", for: .normal)
         cancelBtn.setTitleColor(.white, for: .normal)
         cancelBtn.setTitleColor(UIColor(white: 0.5, alpha: 1), for: .highlighted)
-        cancelBtn.titleLabel?.font = UIFont.boldSystemFont(ofSize: 16)
+        cancelBtn.titleLabel?.font = UIFont.boldSystemFont(ofSize: s.rowFont)
         cancelBtn.addTarget(self, action: #selector(pickerCancelTapped), for: .touchUpInside)
         panel.addSubview(cancelBtn)
 
         confirmBtn.setTitle(confirmTitle, for: .normal)
         confirmBtn.setTitleColor(Theme.accent, for: .normal)
         confirmBtn.setTitleColor(Theme.accent.withAlphaComponent(0.5), for: .highlighted)
-        confirmBtn.titleLabel?.font = UIFont.boldSystemFont(ofSize: 16)
+        confirmBtn.titleLabel?.font = UIFont.boldSystemFont(ofSize: s.rowFont)
         confirmBtn.addTarget(self, action: #selector(pickerConfirmTapped), for: .touchUpInside)
         panel.addSubview(confirmBtn)
     }
 
     private func buildRows() {
+        let style = DownloadOptionsView.style
         for (s, section) in sections.enumerated() {
             if !section.title.isEmpty {
                 let header = UILabel()
                 header.text = section.title.uppercased()
                 header.textColor = UIColor(white: 0.55, alpha: 1)
                 header.backgroundColor = .clear
-                header.font = UIFont.boldSystemFont(ofSize: 11)
+                header.font = UIFont.boldSystemFont(ofSize: style.headerFont)
                 scroll.addSubview(header)
                 sectionHeaders[s] = header
             }
@@ -260,7 +255,7 @@ final class DownloadOptionsView: UIView {
                 detail.text = row.detail
                 detail.textColor = UIColor(white: 0.6, alpha: 1)
                 detail.backgroundColor = .clear
-                detail.font = UIFont.systemFont(ofSize: 13)
+                detail.font = UIFont.systemFont(ofSize: style.detailFont)
                 detail.textAlignment = .right
                 btn.addSubview(detail)
 
@@ -268,7 +263,7 @@ final class DownloadOptionsView: UIView {
                 // Unicode 7.0 glyphs that render blank there.
                 let mark = UILabel()
                 mark.backgroundColor = .clear
-                mark.font = UIFont.boldSystemFont(ofSize: 16)
+                mark.font = UIFont.boldSystemFont(ofSize: style.rowFont)
                 mark.textAlignment = .center
                 btn.addSubview(mark)
 
@@ -292,21 +287,24 @@ final class DownloadOptionsView: UIView {
         super.layoutSubviews()
         backdrop.frame = bounds
         let line = 1 / UIScreen.main.scale
-        let rowH = DownloadOptionsView.rowH, headerH = DownloadOptionsView.headerH
-        let topH = DownloadOptionsView.titleH, footH = DownloadOptionsView.footH
-        let markW = DownloadOptionsView.markW, detailW = DownloadOptionsView.detailW
-        let pw = min(bounds.width - 40, DownloadOptionsView.maxWidth)
+        let st = DownloadOptionsView.style
+        let rowH = st.rowH, headerH = st.headerH
+        let topH = st.titleH, footH = st.cancelH
+        let markW = st.markW, detailW = st.detailW
+        let inset = st.pad(12)
+        let pw = min(bounds.width - 40, st.maxWidth)
         // The status bar overlays the window's top edge: the panel centres in the room below.
         let top: CGFloat = superview is UIWindow ? UIApplication.shared.statusBarFrame.height : 0
 
-        titleLabel.frame = CGRect(x: 12, y: 0, width: pw - 24, height: topH)
+        titleLabel.frame = CGRect(x: inset, y: 0, width: pw - 2 * inset, height: topH)
 
         // Headings and rows, in the scroller's own coordinates.
         var y: CGFloat = 0
         var idx = 0
         for (s, section) in sections.enumerated() {
             if let header = sectionHeaders[s] {
-                header.frame = CGRect(x: 12, y: y + 8, width: pw - 24, height: headerH - 8)
+                let gap = st.pad(8)
+                header.frame = CGRect(x: inset, y: y + gap, width: pw - 2 * inset, height: headerH - gap)
                 y += headerH
             }
             for _ in section.rows {
@@ -314,10 +312,12 @@ final class DownloadOptionsView: UIView {
                 rowButtons[idx].frame = CGRect(x: 0, y: y, width: pw, height: rowH)
                 rowLines[idx].frame = CGRect(x: 0, y: y, width: pw, height: line)
                 // name | detail | tick, the last two right-anchored
-                rowNameLabels[idx].frame = CGRect(x: 12, y: 0, width: max(0, pw - 12 - detailW - markW - 8),
+                rowNameLabels[idx].frame = CGRect(x: inset, y: 0,
+                                                  width: max(0, pw - inset - detailW - markW - st.pad(8)),
                                                   height: rowH)
-                rowDetailLabels[idx].frame = CGRect(x: pw - markW - detailW - 4, y: 0, width: detailW, height: rowH)
-                rowMarkLabels[idx].frame = CGRect(x: pw - markW - 6, y: 0, width: markW, height: rowH)
+                rowDetailLabels[idx].frame = CGRect(x: pw - markW - detailW - st.pad(4), y: 0,
+                                                    width: detailW, height: rowH)
+                rowMarkLabels[idx].frame = CGRect(x: pw - markW - st.pad(6), y: 0, width: markW, height: rowH)
                 y += rowH
                 idx += 1
             }
@@ -326,7 +326,7 @@ final class DownloadOptionsView: UIView {
 
         // The rows scroll when the screen is short of room (five video tiers, the audio, the
         // destinations and the captions outgrow a 3.5-inch screen).
-        let roomH = bounds.height - top - 2 * DownloadOptionsView.margin - topH - line - footH
+        let roomH = bounds.height - top - 2 * st.margin - topH - line - footH
         let scrollH = max(min(contentH, roomH), min(contentH, rowH))
         let ph = topH + scrollH + line + footH
         let roomY = bounds.height - top
@@ -387,7 +387,8 @@ final class DownloadOptionsView: UIView {
             let picked = selection[path.section].contains(path.row)
             let row = sections[path.section].rows[path.row]
             let name = rowNameLabels[i]
-            name.font = picked ? UIFont.boldSystemFont(ofSize: 16) : UIFont.systemFont(ofSize: 16)
+            let size = DownloadOptionsView.style.rowFont
+            name.font = picked ? UIFont.boldSystemFont(ofSize: size) : UIFont.systemFont(ofSize: size)
             name.textColor = picked ? Theme.accent
                 : (row.enabled ? UIColor.white : UIColor(white: 0.45, alpha: 1))
             rowMarkLabels[i].text = picked ? "\u{2713}" : row.mark

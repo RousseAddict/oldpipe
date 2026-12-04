@@ -29,6 +29,41 @@ import UIKit
 //    buttons above it).
 //  - No clipsToBounds with a corner radius (an off-screen render pass on every frame).
 //  - Timing is UIView animation only. There is no Dispatch on iOS 5.
+// MARK: - MenuStyle
+// The measures of the app's menus. AppMenu and the Download picker read the same ones, so the
+// two stay one look. An iPad gets them about 1.3x: at the iPhone's size a menu was a small card
+// in the middle of a 768x1024 screen. The iPad mini draws a point at the iPhone's physical size,
+// but is held farther away, and iOS does not tell it apart from a full-size iPad anyway. The
+// iPhone's are the numbers it always had.
+struct MenuStyle {
+    let maxWidth: CGFloat       // the panel, room allowing
+    let cornerRadius: CGFloat
+    let margin: CGFloat         // kept clear above and below the panel
+    let rowH: CGFloat
+    let titleH: CGFloat         // the heading's band, at least
+    let cancelH: CGFloat        // Cancel, and the picker's Cancel | Download bar
+    let headerH: CGFloat        // a picker section's heading band
+    let markW: CGFloat          // the picker's tick column
+    let detailW: CGFloat        // the picker's size column
+    let rowFont: CGFloat        // rows, ticks, Cancel and Download
+    let titleFont: CGFloat      // the heading
+    let detailFont: CGFloat     // the picker's sizes
+    let headerFont: CGFloat     // the picker's section headings
+    let scale: CGFloat          // for the small paddings in between
+
+    // Text inset and paddings, scaled from their iPhone values.
+    func pad(_ v: CGFloat) -> CGFloat { return round(v * scale) }
+
+    static let iPhone = MenuStyle(maxWidth: 320, cornerRadius: 10, margin: 12, rowH: 40, titleH: 34,
+                                 cancelH: 44, headerH: 26, markW: 28, detailW: 90, rowFont: 16,
+                                 titleFont: 13, detailFont: 13, headerFont: 11, scale: 1)
+    static let iPad = MenuStyle(maxWidth: 440, cornerRadius: 12, margin: 16, rowH: 52, titleH: 44,
+                               cancelH: 56, headerH: 34, markW: 36, detailW: 116, rowFont: 20,
+                               titleFont: 16, detailFont: 16, headerFont: 14, scale: 1.3)
+    // Decided once: a device does not change idiom.
+    static let current = UIDevice.current.userInterfaceIdiom == .pad ? iPad : iPhone
+}
+
 final class AppMenu: UIView {
 
     // The menu up right now. There is only ever one: opening another closes this one,
@@ -75,12 +110,8 @@ final class AppMenu: UIView {
     private var checkedRow = -1
     private var scrolledToChecked = false
 
-    private static let rowH: CGFloat = 40
-    private static let titleH: CGFloat = 34
+    private static let style = MenuStyle.current
     private static let maxTitleLines: CGFloat = 4
-    private static let cancelH: CGFloat = 44
-    private static let margin: CGFloat = 12
-    private static let maxWidth: CGFloat = 320
     private static let lineColor = UIColor(white: 1, alpha: 0.12)
     private static let rowHighlight = UIColor(white: 1, alpha: 0.14)
 
@@ -96,7 +127,7 @@ final class AppMenu: UIView {
             let lbl = UILabel()
             lbl.backgroundColor = .clear
             lbl.textColor = UIColor(white: 0.6, alpha: 1)
-            lbl.font = UIFont.boldSystemFont(ofSize: 13)
+            lbl.font = UIFont.boldSystemFont(ofSize: AppMenu.style.titleFont)
             lbl.textAlignment = .center
             // Wraps: the Download menu's title can be two lines, Share's is the whole link.
             // Before iOS 7, sizeThatFits measures one line unless BOTH of these are set.
@@ -120,7 +151,7 @@ final class AppMenu: UIView {
         panel.backgroundColor = UIColor(white: 0.12, alpha: 1)
         // The layer's own background rounds without clipping, and nothing filled reaches a
         // corner: the rows start below the title (or a 6pt pad), Cancel highlights by colour.
-        panel.layer.cornerRadius = 10
+        panel.layer.cornerRadius = AppMenu.style.cornerRadius
         addSubview(panel)
         if let lbl = heading { panel.addSubview(lbl) }
 
@@ -139,9 +170,10 @@ final class AppMenu: UIView {
             b.tag = i
             b.setTitle(rowTitle, for: .normal)
             b.setTitleColor(red ? Theme.accent : .white, for: .normal)
-            b.titleLabel?.font = checked ? UIFont.boldSystemFont(ofSize: 16) : UIFont.systemFont(ofSize: 16)
+            let s = AppMenu.style
+            b.titleLabel?.font = checked ? UIFont.boldSystemFont(ofSize: s.rowFont) : UIFont.systemFont(ofSize: s.rowFont)
             b.titleLabel?.lineBreakMode = .byTruncatingTail
-            b.contentEdgeInsets = UIEdgeInsets(top: 0, left: 12, bottom: 0, right: 12)
+            b.contentEdgeInsets = UIEdgeInsets(top: 0, left: s.pad(12), bottom: 0, right: s.pad(12))
             b.addTarget(self, action: #selector(menuRowDown(_:)), for: [.touchDown, .touchDragEnter])
             b.addTarget(self, action: #selector(menuRowUp(_:)), for: [.touchUpOutside, .touchCancel, .touchDragExit])
             b.addTarget(self, action: #selector(menuRowTapped(_:)), for: .touchUpInside)
@@ -160,7 +192,7 @@ final class AppMenu: UIView {
         cancelButton.setTitle(cancelTitle, for: .normal)
         cancelButton.setTitleColor(.white, for: .normal)
         cancelButton.setTitleColor(UIColor(white: 0.5, alpha: 1), for: .highlighted)
-        cancelButton.titleLabel?.font = UIFont.boldSystemFont(ofSize: 16)
+        cancelButton.titleLabel?.font = UIFont.boldSystemFont(ofSize: AppMenu.style.rowFont)
         cancelButton.addTarget(self, action: #selector(menuCancelTapped), for: .touchUpInside)
         panel.addSubview(cancelButton)
     }
@@ -173,26 +205,28 @@ final class AppMenu: UIView {
         super.layoutSubviews()
         backdrop.frame = bounds
         let line = 1 / UIScreen.main.scale
-        let rowH = AppMenu.rowH
-        let margin = AppMenu.margin
-        let pw = min(bounds.width - 40, AppMenu.maxWidth)
+        let s = AppMenu.style
+        let rowH = s.rowH
+        let margin = s.margin
+        let inset = s.pad(12)
+        let pw = min(bounds.width - 40, s.maxWidth)
         // Over a page the status bar overlays the window's top edge on every iOS: the panel
         // centres in the room below it. The fullscreen overlay has no status bar over it.
         let top: CGFloat = superview is UIWindow ? UIApplication.shared.statusBarFrame.height : 0
 
         // The title wraps, up to four lines. Without one the first row would meet the rounded
         // top corner, where its square highlight would show, so a little padding goes there.
-        var topH: CGFloat = 6
+        var topH: CGFloat = s.pad(6)
         if let h = heading, let font = h.font {
-            let fit = h.sizeThatFits(CGSize(width: pw - 24, height: CGFloat.greatestFiniteMagnitude))
+            let fit = h.sizeThatFits(CGSize(width: pw - 2 * inset, height: CGFloat.greatestFiniteMagnitude))
             let textH = min(ceil(fit.height), ceil(font.lineHeight * AppMenu.maxTitleLines))
-            topH = max(AppMenu.titleH, textH + 16)
-            h.frame = CGRect(x: 12, y: floor((topH - textH) / 2), width: pw - 24, height: textH)
+            topH = max(s.titleH, textH + s.pad(16))
+            h.frame = CGRect(x: inset, y: floor((topH - textH) / 2), width: pw - 2 * inset, height: textH)
         }
         let allRowsH = CGFloat(rowButtons.count) * rowH
-        let roomH = bounds.height - top - 2 * margin - topH - line - AppMenu.cancelH
+        let roomH = bounds.height - top - 2 * margin - topH - line - s.cancelH
         let rowsH = max(min(allRowsH, roomH), min(allRowsH, rowH))
-        let ph = topH + rowsH + line + AppMenu.cancelH
+        let ph = topH + rowsH + line + s.cancelH
 
         let roomY = bounds.height - top
         panel.frame = CGRect(x: floor((bounds.width - pw) / 2), y: top + max(floor((roomY - ph) / 2), 0),
@@ -206,7 +240,7 @@ final class AppMenu: UIView {
             rowLines[n].frame = CGRect(x: 0, y: y, width: pw, height: line)
         }
         cancelLine.frame = CGRect(x: 0, y: topH + rowsH, width: pw, height: line)
-        cancelButton.frame = CGRect(x: 0, y: topH + rowsH + line, width: pw, height: AppMenu.cancelH)
+        cancelButton.frame = CGRect(x: 0, y: topH + rowsH + line, width: pw, height: s.cancelH)
 
         // The checked row is centred once, on the first layout. A refit after that only keeps
         // the offset in range, so turning the iPad doesn't undo the viewer's own scrolling.
