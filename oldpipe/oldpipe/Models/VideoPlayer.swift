@@ -15,8 +15,9 @@ class VideoPlayer {
 
     // Persistent layer — each VideoPlayerVC reattaches it into its own video container
     // (and the fullscreen overlay). Removing it from a superlayer does NOT stop audio.
-    // A PlayerLayer so the stats overlay travels with the picture (see PlayerStats.swift).
-    let layer = PlayerLayer()
+    // A plain AVPlayerLayer: the stats overlay rides on it as a sublayer (StatsOverlay in
+    // PlayerStats.swift). A Swift subclass of it crashed the app at launch on iOS 8.4.1.
+    let layer = AVPlayerLayer()
     private let stats = PlayerStats()
 
     private(set) var player: AVPlayer?

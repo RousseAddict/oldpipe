@@ -130,15 +130,21 @@ final class PlayerStats {
         DebugLog.log("Stats", p.joined(separator: " · "))
     }
 
+    // The box over the video, on the player's own layer (StatsOverlay below).
+    private static let overlay = StatsOverlay()
+    private static func showOverlay(_ text: String?) {
+        overlay.show(text, on: VideoPlayer.shared.layer)
+    }
+
     // The player is closed or gave up: summary, and the overlay comes down.
     func close(_ reason: String) {
         finish(reason)
         videoId = ""
-        VideoPlayer.shared.layer.showStats(nil)
+        PlayerStats.showOverlay(nil)
     }
 
     func settingChanged() {
-        if AppSettings.playerStats { tick() } else { VideoPlayer.shared.layer.showStats(nil) }
+        if AppSettings.playerStats { tick() } else { PlayerStats.showOverlay(nil) }
     }
 
     private func reset() {
@@ -226,7 +232,7 @@ final class PlayerStats {
         }
 
         guard AppSettings.playerStats else { return }
-        vp.layer.showStats(overlayText(item: item, pos: pos, ready: ready, mem: mem))
+        PlayerStats.showOverlay(overlayText(item: item, pos: pos, ready: ready, mem: mem))
     }
 
     private func overlayText(item: AVPlayerItem, pos: Double, ready: Bool, mem: UInt64) -> String {
@@ -419,63 +425,58 @@ private final class StatsTimerTarget: NSObject {
     @objc func fire() { block() }
 }
 
-// MARK: - PlayerLayer
-// The layer every screen hosts for video (VideoPlayer.layer). Screens only set its frame,
-// gravity and superlayer, so the stats box rides along into fullscreen, Shorts and the iPad
-// card without any of them knowing: no extra view to move in and out of fullscreen. It hides
-// while the picture is under 150 pt tall (the mini bar), where it would cover all of it.
-final class PlayerLayer: AVPlayerLayer {
-    private let statsBox = CALayer()
-    private let statsText = CATextLayer()
-    private var statsSize = CGSize.zero
-    private var statsOn = false
+// MARK: - StatsOverlay
+// The stats box, a sublayer of the layer every screen hosts for video (VideoPlayer.layer).
+// Screens only set that layer's frame, gravity and superlayer, so the box rides along into
+// fullscreen, Shorts and the iPad card without any of them knowing: no extra view to move in
+// and out of fullscreen. It hides while the picture is under 150 pt tall (the mini bar), where
+// it would cover all of it.
+//
+// It was first a Swift subclass of AVPlayerLayer, laid out from layoutSublayers. On iOS 8.4.1
+// (iPad mini) that killed the app at launch: SIGSEGV in libobjc, inside -[AVPlayerLayer init]
+// called as the subclass's super.init(), while iOS 5 and 7 ran it fine. So the layer is a plain
+// AVPlayerLayer again and the box is only its sublayer. Without that override the box is placed
+// on each refresh (once a second): after the picture changes size it can sit a second as it was.
+final class StatsOverlay {
+    private let box = CALayer()
+    private let text = CATextLayer()
+    private var size = CGSize.zero
+    private var on = false
 
-    override init() {
-        super.init()
+    init() {
         // No implicit animations: each second's numbers replace the last, not cross-fade.
         let still: [String: CAAction] = ["bounds": NSNull(), "position": NSNull(), "hidden": NSNull(),
                                          "contents": NSNull(), "string": NSNull()]
-        statsBox.actions = still
-        statsBox.backgroundColor = UIColor(white: 0, alpha: 0.6).cgColor
-        statsBox.zPosition = 10
-        statsBox.isHidden = true
-        statsText.actions = still
-        statsText.fontSize = 9
-        statsText.foregroundColor = UIColor.white.cgColor
-        statsText.contentsScale = UIScreen.main.scale
-        statsText.truncationMode = .end
-        statsBox.addSublayer(statsText)
-        addSublayer(statsBox)
+        box.actions = still
+        box.backgroundColor = UIColor(white: 0, alpha: 0.6).cgColor
+        box.zPosition = 10
+        box.isHidden = true
+        text.actions = still
+        text.fontSize = 9
+        text.foregroundColor = UIColor.white.cgColor
+        text.contentsScale = UIScreen.main.scale
+        text.truncationMode = .end
+        box.addSublayer(text)
     }
 
-    override init(layer: Any) { super.init(layer: layer) }
-    required init?(coder: NSCoder) { super.init(coder: coder) }
-
-    // nil takes the box down.
-    func showStats(_ text: String?) {
-        statsOn = text != nil
-        if let t = text {
-            statsText.string = t
-            let s = statsText.preferredFrameSize()
-            statsSize = s.width > 0
+    // `t` over `host`; nil takes the box down.
+    func show(_ t: String?, on host: CALayer) {
+        on = t != nil
+        if let t = t {
+            if box.superlayer !== host { host.addSublayer(box) }
+            text.string = t
+            let s = text.preferredFrameSize()
+            size = s.width > 0
                 ? CGSize(width: ceil(s.width), height: ceil(s.height))
                 : CGSize(width: 1000, height: CGFloat(t.components(separatedBy: "\n").count) * 11)
         }
-        layoutStats()
-    }
-
-    override func layoutSublayers() {
-        super.layoutSublayers()
-        layoutStats()
-    }
-
-    private func layoutStats() {
-        let show = statsOn && bounds.height >= 150
-        if statsBox.isHidden == show { statsBox.isHidden = !show }
-        guard show else { return }
+        let bounds = host.bounds
+        let shown = on && bounds.height >= 150
+        if box.isHidden == shown { box.isHidden = !shown }
+        guard shown else { return }
         let pad: CGFloat = 3
-        let w = min(statsSize.width + 2 * pad, bounds.width - 8)
-        statsBox.frame = CGRect(x: 4, y: 4, width: w, height: statsSize.height + 2 * pad)
-        statsText.frame = CGRect(x: pad, y: pad, width: w - 2 * pad, height: statsSize.height)
+        let w = min(size.width + 2 * pad, bounds.width - 8)
+        box.frame = CGRect(x: 4, y: 4, width: w, height: size.height + 2 * pad)
+        text.frame = CGRect(x: pad, y: pad, width: w - 2 * pad, height: size.height)
     }
 }
