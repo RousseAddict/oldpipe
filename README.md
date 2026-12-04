@@ -89,6 +89,7 @@ oldpipe follows the same principles as [NewPipe](https://newpipe.net) on Android
 - Double-tap the left/right edge to seek ±15s
 - Resume where you left off, with each video's progress shown in History
 - Autoplay-next through playlists, in order or shuffled
+- A play queue: long-press any video to line it up after the one playing
 - Fullscreen with rotation
 
 **Beyond the app**
