@@ -195,6 +195,11 @@ class HomeVC: UIViewController, UITableViewDataSource, UITableViewDelegate {
         // pbxproj so autoresizing never triggers there.
         tableView.autoresizingMask = iPadFlexWidthHeight
         view.addSubview(tableView)
+        // A long press queues the row's video behind the one playing (QueueMenu).
+        HoldToQueue.attach(to: tableView, in: self) { [weak self] ip in
+            guard let list = self?.videos, ip.row < list.count else { return nil }
+            return list[ip.row]
+        }
 
         // Pull-to-refresh (UIRefreshControl is iOS 6+; add as a subview of the plain
         // table). The iOS 5 build goes without it — the feed still reloads on appear.

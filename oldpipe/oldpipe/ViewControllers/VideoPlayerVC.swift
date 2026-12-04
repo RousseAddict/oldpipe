@@ -32,6 +32,9 @@ class VideoPlayerVC: UIViewController, UIActionSheetDelegate, UIAlertViewDelegat
 
     // Add-to-playlist chooser state (index → playlist mapping for the action sheet).
     private var pendingPlaylists: [Playlist] = []
+    // Its first row while another video plays: "Queue", or QueueMenu.removeTitle when this
+    // video is already waiting. nil = no such row, and the playlists start at row 0.
+    private var pendingQueueRow: String?
 
     // Chromecast. The connection and cast mode belong to CastController.shared; this page only
     // shows them. castDevices maps the picker action-sheet indices to devices.
@@ -226,6 +229,7 @@ class VideoPlayerVC: UIViewController, UIActionSheetDelegate, UIAlertViewDelegat
     // queue; a tap skips to it. nextBtn is the same action in the control bar.
     private var upNextRow: UIButton?
     private var upNextTitle: UILabel?
+    private var upNextLabel: UILabel?   // "Up next", with how many are queued by hand
     private var nextBtn: UIButton?
     // The spinner is up for a start the player is making by itself (Next, a playlist
     // advance) until that start settles — see handleStartSettled.
@@ -876,6 +880,14 @@ class VideoPlayerVC: UIViewController, UIActionSheetDelegate, UIAlertViewDelegat
         if let bar = controlsView { layoutControls(width: bar.bounds.width) }
     }
 
+    // After this page starts its own video: a video played by hand takes the videos queued
+    // by hand along (VideoPlayer.carryQueue), so Up next may appear only now. Laid out again
+    // only when the row has to show or go, not on every start.
+    private func refreshUpNextIfChanged() {
+        let hasNext = sp.nextInQueue(after: video.id) != nil
+        if hasNext == (upNextRow?.isHidden ?? true) { refreshUpNext() }
+    }
+
     // MARK: - Orientation → fullscreen
 
     // The app window stays portrait (iOS 6-safe); rotating the device drives the
@@ -1316,6 +1328,7 @@ class VideoPlayerVC: UIViewController, UIActionSheetDelegate, UIAlertViewDelegat
         sv.addSubview(un)
         upNextRow = un
         upNextTitle = unTitle
+        upNextLabel = unLabel
 
         relayout()
     }
@@ -1420,6 +1433,9 @@ class VideoPlayerVC: UIViewController, UIActionSheetDelegate, UIAlertViewDelegat
         // Up next, while this video has a next one in the playlist queue.
         if let row = upNextRow, let next = sp.nextInQueue(after: video.id) {
             upNextTitle?.text = next.title
+            // Videos added with Add to Queue: how many are lined up, when more than this one.
+            let queued = sp.queuedCount
+            upNextLabel?.text = queued > 1 ? "Up next \u{2022} \(queued) in queue" : "Up next"
             row.frame = CGRect(x: padding, y: y, width: w - padding * 2, height: row.bounds.height)
             row.isHidden = false
             y += row.bounds.height + 12
@@ -2254,6 +2270,9 @@ class VideoPlayerVC: UIViewController, UIActionSheetDelegate, UIAlertViewDelegat
         tapBtn.tag = index
         tapBtn.addTarget(self, action: #selector(relatedRowTapped(_:)), for: .touchUpInside)
         row.addSubview(tapBtn)
+        // A long press queues it behind the video playing (QueueMenu); on that video's own
+        // page the Up next row shows it at once.
+        HoldToQueue.attach(to: row, in: self, video: v, onChange: { [weak self] in self?.refreshUpNext() })
 
         return row
     }
@@ -2430,10 +2449,20 @@ class VideoPlayerVC: UIViewController, UIActionSheetDelegate, UIAlertViewDelegat
 
     @objc private func addToPlaylistTapped() {
         pendingPlaylists = PlaylistManager.all()
-        // Build buttons explicitly: [playlist…] then "New Playlist…" then "Cancel".
+        // The queue is the session's own playlist: while another video plays, this one can go
+        // after it from here too (the lists do it with a long press — QueueMenu).
+        pendingQueueRow = nil
+        if let anchor = sp.queueAnchor, anchor.id != video.id {
+            pendingQueueRow = sp.isQueued(video.id) ? QueueMenu.removeTitle : "Queue"
+        }
+        // Build buttons explicitly: [Queue] then [playlist…] then "New Playlist…" then "Cancel".
         let sheet = UIActionSheet()
         sheet.delegate = self
         sheet.title = "Add to playlist"
+        if let q = pendingQueueRow {
+            let i = sheet.addButton(withTitle: q)
+            if q == QueueMenu.removeTitle { sheet.destructiveButtonIndex = i }
+        }
         for pl in pendingPlaylists { sheet.addButton(withTitle: pl.name) }
         sheet.addButton(withTitle: "New Playlist\u{2026}")
         let cancelIdx = sheet.addButton(withTitle: "Cancel")
@@ -2514,8 +2543,17 @@ class VideoPlayerVC: UIViewController, UIActionSheetDelegate, UIAlertViewDelegat
                 observeFileExport()   // "File • Stopping...", then the usual label
             }
         } else if actionSheet.tag == 2 {
-            if buttonIndex < pendingPlaylists.count {
-                let pl = pendingPlaylists[buttonIndex]
+            let queueRows = pendingQueueRow == nil ? 0 : 1
+            let plIndex = buttonIndex - queueRows
+            if queueRows == 1 && buttonIndex == 0 {
+                if pendingQueueRow == QueueMenu.removeTitle {
+                    QueueMenu.remove(video)
+                    flash(addPlaylistBtn, "Removed", revertTo: "Playlist")
+                } else if QueueMenu.add(video) {
+                    flash(addPlaylistBtn, "Queued \u{2713}", revertTo: "Playlist")
+                }
+            } else if plIndex >= 0 && plIndex < pendingPlaylists.count {
+                let pl = pendingPlaylists[plIndex]
                 PlaylistManager.add(video: video, to: pl.id)
                 flash(addPlaylistBtn, "Added \u{2713}", revertTo: "Playlist")
             } else if actionSheet.buttonTitle(at: buttonIndex) == "New Playlist\u{2026}" {
@@ -2665,6 +2703,8 @@ class VideoPlayerVC: UIViewController, UIActionSheetDelegate, UIAlertViewDelegat
     @objc private func castDidChange() {
         if !castPickerPending { updateCastButton() }
         if cast.isCasting(video.id) {
+            // Cast from here by hand, it took the waiting queue along (VideoPlayer.carryQueue).
+            refreshUpNextIfChanged()
             if castPanel?.isHidden ?? true { showCastPanel() } else { refreshCastPanel() }
         } else if !(castPanel?.isHidden ?? true) {
             hideCastPanel()
@@ -4292,6 +4332,7 @@ class VideoPlayerVC: UIViewController, UIActionSheetDelegate, UIAlertViewDelegat
     private func startPlayback(url: URL, isLocal: Bool) {
         let resume = DownloadManager.position(for: video.id)
         sp.load(video: video, url: url, isLocal: isLocal, resume: resume, artwork: thumbView?.image)
+        refreshUpNextIfChanged()
         attachLayer()
         DebugLog.log("Player", "startPlayback id=\(video.id) isLocal=\(isLocal) url=\(url.absoluteString)")
         pollUntilReady(maxTicks: 40, interval: 0.25, onReady: { [weak self] in
@@ -4328,6 +4369,7 @@ class VideoPlayerVC: UIViewController, UIActionSheetDelegate, UIAlertViewDelegat
         // After load(), which clears the field when the video changed — the singleton's
         // reconnect watchdog re-resolves the stream and needs to know the tier it is on.
         sp.activeItag = activeItag
+        refreshUpNextIfChanged()
         attachLayer()
         DebugLog.log("Player", "tryStream id=\(video.id) url=\(urlStr) maxTicks=\(maxTicks)")
         pollUntilReady(maxTicks: maxTicks, interval: 0.25, onReady: { [weak self] in

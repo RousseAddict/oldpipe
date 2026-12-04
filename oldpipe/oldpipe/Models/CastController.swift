@@ -145,6 +145,8 @@ final class CastController {
         // The phone stops playing and saves its position, which is where the TV starts.
         // The queue stays: it drives Next and autoplay on the TV.
         VideoPlayer.shared.stop(keepQueue: true)
+        // A video cast by hand keeps the videos queued by hand coming after it, as on the phone.
+        VideoPlayer.shared.carryQueue(into: video)
         self.video = video
         phase = .loading
         failure = ""

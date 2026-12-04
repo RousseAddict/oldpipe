@@ -60,6 +60,16 @@ class MiniPlayerBar: UIView {
     // Posted by a page that just changed whether it shows its video: poll now.
     static let refreshNotification = Notification.Name("oldpipe.miniPlayerBar.refresh")
 
+    // A few words in place of the channel line for two seconds ("Added to queue"): what an
+    // action on another page did, when that page shows no change of its own.
+    static let noteNotification = Notification.Name("oldpipe.miniPlayerBar.note")
+    static func note(_ text: String) {
+        NotificationCenter.default.post(name: noteNotification, object: text)
+    }
+    private static let sublineColor = UIColor(white: 0.7, alpha: 1)
+    private var noteUntil: CFAbsoluteTime = 0   // 0 = no note up
+    private var subline = ""                    // what the channel line says when no note is up
+
     // Callbacks wired up by AppDelegate.
     var onOpen: ((Video) -> Void)?
     var navProvider: (() -> UINavigationController?)?
@@ -126,9 +136,24 @@ class MiniPlayerBar: UIView {
         startPolling()
         NotificationCenter.default.addObserver(self, selector: #selector(refreshNow),
                                                name: MiniPlayerBar.refreshNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(showNote(_:)),
+                                               name: MiniPlayerBar.noteNotification, object: nil)
     }
 
     @objc private func refreshNow() { poll() }
+
+    @objc private func showNote(_ n: Notification) {
+        guard let text = n.object as? String else { return }
+        noteUntil = CFAbsoluteTimeGetCurrent() + 2
+        channelLabel.textColor = .white
+        channelLabel.text = text
+    }
+
+    // The channel line (or the cast status), held back while a note is up.
+    private func showSubline(_ s: String) {
+        subline = s
+        if noteUntil == 0, channelLabel.text != s { channelLabel.text = s }
+    }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) not used") }
 
@@ -170,7 +195,7 @@ class MiniPlayerBar: UIView {
         addSubview(titleLabel)
 
         channelLabel.backgroundColor = .clear
-        channelLabel.textColor = UIColor(white: 0.7, alpha: 1)
+        channelLabel.textColor = MiniPlayerBar.sublineColor
         channelLabel.font = UIFont.systemFont(ofSize: 12)
         addSubview(channelLabel)
 
@@ -256,6 +281,11 @@ class MiniPlayerBar: UIView {
         // Nothing here is on screen in the background, and background audio keeps the app (and
         // this timer) running for as long as it plays. The first tick after the return catches up.
         if UIApplication.shared.applicationState == .background { return }
+        if noteUntil > 0, CFAbsoluteTimeGetCurrent() >= noteUntil {
+            noteUntil = 0
+            channelLabel.textColor = MiniPlayerBar.sublineColor
+            channelLabel.text = subline
+        }
         let sp = VideoPlayer.shared
         let top = navProvider?()?.topViewController
         let cast = CastController.shared
@@ -281,7 +311,7 @@ class MiniPlayerBar: UIView {
             shownCast = false
             shownIsAudio = DownloadManager.isAudioOnly(video.id)
             titleLabel.text = video.title
-            channelLabel.text = video.channelName
+            showSubline(video.channelName)
             showThumbnail(video.thumbnailURL)
             placeVideo()
         }
@@ -645,8 +675,7 @@ class MiniPlayerBar: UIView {
             placeVideo()   // the picture is on the TV: back in the bar, no toggle
         }
         // Rewritten only on change: assigning the same text still relayouts the label twice a second.
-        let status = cast.statusText
-        if channelLabel.text != status { channelLabel.text = status }
+        showSubline(cast.statusText)
 
         showPlayImage(cast.isPlaying ? "pause" : "play")
         showProgress(cast.duration > 0 ? CGFloat(cast.position / cast.duration) : 0)

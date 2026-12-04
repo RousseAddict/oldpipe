@@ -341,6 +341,8 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
     //   oldpipe://scroll/<y>, oldpipe://back   scroll the top page / pop it
     //   oldpipe://search[/<query>]      open Search as its bar button does, optionally running <query>
     //   oldpipe://tap/<row>             select row <row> of the top page's list, as a tap would
+    //   oldpipe://hold/<row>            long-press row <row> of the top page's list (or its n-th
+    //                                   Related row on a video page): the Add to Queue menu
     //   oldpipe://press/<action>[/<n>]  tap the top page's button or bar item wired to <action>,
     //                                   e.g. playTapped, channelTapped, toggleMenu; with <n>, the
     //                                   n-th such button from 0 (pillTapped/1 = the first group)
@@ -384,6 +386,11 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
                row >= 0, row < table.numberOfRows(inSection: 0) {
                 table.delegate?.tableView?(table, didSelectRowAt: IndexPath(row: row, section: 0))
             }
+            return true
+        }
+        if url.host == "hold", let row = Int(url.lastPathComponent),
+           let page = (window?.rootViewController as? UINavigationController)?.topViewController {
+            HoldToQueue.hold(row: row, on: page)
             return true
         }
         if url.host == "press",

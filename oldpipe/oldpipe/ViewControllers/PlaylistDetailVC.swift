@@ -59,6 +59,11 @@ class PlaylistDetailVC: UIViewController, UITableViewDataSource, UITableViewDele
         // portrait-locked in the pbxproj so autoresizing never triggers there.
         tableView.autoresizingMask = iPadFlexWidthHeight
         view.addSubview(tableView)
+        // A long press queues the row's video behind the one playing (QueueMenu).
+        HoldToQueue.attach(to: tableView, in: self) { [weak self] ip in
+            guard let list = self?.videos, ip.row < list.count else { return nil }
+            return list[ip.row]
+        }
 
         emptyView = EmptyStateView(mark: .playlist, title: "This playlist is empty",
                                    body: "Add videos with the Playlist button under any video.")

@@ -108,6 +108,7 @@
 		BB000001000000000000BC13 /* MiniPlayerBar.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB000001000000000000BB13 /* MiniPlayerBar.swift */; };
 		BB000001000000000000BC2B /* Theme.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB000001000000000000BB2B /* Theme.swift */; };
 		BB000001000000000000BC38 /* EmptyStateView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB000001000000000000BB38 /* EmptyStateView.swift */; };
+		BB000001000000000000BC3B /* QueueMenu.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB000001000000000000BB3B /* QueueMenu.swift */; };
 		BB000001000000000000BC39 /* AppMenu.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB000001000000000000BB39 /* AppMenu.swift */; };
 		BB000001000000000000BC2C /* TableViewCompat.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB000001000000000000BB2C /* TableViewCompat.swift */; };
 		BB000001000000000000BC2D /* ios5_start.S in Sources */ = {isa = PBXBuildFile; fileRef = BB000001000000000000BB2D /* ios5_start.S */; };
@@ -237,6 +238,7 @@
 		BB000001000000000000BB13 /* MiniPlayerBar.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MiniPlayerBar.swift; sourceTree = "<group>"; };
 		BB000001000000000000BB2B /* Theme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Theme.swift; sourceTree = "<group>"; };
 		BB000001000000000000BB38 /* EmptyStateView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EmptyStateView.swift; sourceTree = "<group>"; };
+		BB000001000000000000BB3B /* QueueMenu.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QueueMenu.swift; sourceTree = "<group>"; };
 		BB000001000000000000BB39 /* AppMenu.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppMenu.swift; sourceTree = "<group>"; };
 		BB000001000000000000BB2C /* TableViewCompat.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TableViewCompat.swift; sourceTree = "<group>"; };
 		BB000001000000000000BB2D /* ios5_start.S */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.asm; path = ios5_start.S; sourceTree = "<group>"; };
@@ -423,6 +425,7 @@
 				BB000001000000000000BB13 /* MiniPlayerBar.swift */,
 				BB000001000000000000BB2B /* Theme.swift */,
 				BB000001000000000000BB38 /* EmptyStateView.swift */,
+				BB000001000000000000BB3B /* QueueMenu.swift */,
 				BB000001000000000000BB39 /* AppMenu.swift */,
 				BB000001000000000000BB2C /* TableViewCompat.swift */,
 				BB000001000000000000BB30 /* DownloadOptionsView.swift */,
@@ -676,6 +679,7 @@
 				BB000001000000000000BC13 /* MiniPlayerBar.swift in Sources */,
 				BB000001000000000000BC2B /* Theme.swift in Sources */,
 				BB000001000000000000BC38 /* EmptyStateView.swift in Sources */,
+				BB000001000000000000BC3B /* QueueMenu.swift in Sources */,
 				BB000001000000000000BC39 /* AppMenu.swift in Sources */,
 				BB000001000000000000BC2C /* TableViewCompat.swift in Sources */,
 				BB000001000000000000BC2D /* ios5_start.S in Sources */,

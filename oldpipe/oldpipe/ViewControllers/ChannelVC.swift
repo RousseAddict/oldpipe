@@ -179,6 +179,11 @@ class ChannelVC: UIViewController, UITableViewDataSource, UITableViewDelegate {
         // Videos table
         videosTable = makeTable(frame: contentFrame)
         view.addSubview(videosTable)
+        // A long press queues the row's video behind the one playing (QueueMenu).
+        HoldToQueue.attach(to: videosTable, in: self) { [weak self] ip in
+            guard let list = self?.videos, ip.row < list.count else { return nil }
+            return list[ip.row]
+        }
         videosStatus = makeStatus(width: w)
         videosStatus.text = "Loading..."
         videosTable.addSubview(videosStatus)
@@ -187,6 +192,10 @@ class ChannelVC: UIViewController, UITableViewDataSource, UITableViewDelegate {
         shortsTable = makeTable(frame: contentFrame)
         shortsTable.isHidden = true
         view.addSubview(shortsTable)
+        HoldToQueue.attach(to: shortsTable, in: self) { [weak self] ip in
+            guard let list = self?.shorts, ip.row < list.count else { return nil }
+            return list[ip.row]
+        }
         shortsStatus = makeStatus(width: w)
         shortsStatus.text = "Loading..."
         shortsTable.addSubview(shortsStatus)

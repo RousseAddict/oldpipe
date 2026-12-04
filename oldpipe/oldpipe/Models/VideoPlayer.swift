@@ -152,12 +152,106 @@ class VideoPlayer {
     func setQueue(_ videos: [Video], startIndex: Int) {
         queue = videos
         queueIndex = startIndex
+        queuedEnd = 0
+        resolvingNext = false
     }
 
     func clearQueue() {
         queue = []
         queueIndex = 0
+        queuedEnd = 0
+        resolvingNext = false
         advanceWait?.cancel(); advanceWait = nil
+    }
+
+    // MARK: - Queued by hand ("Add to Queue")
+    // Videos the user adds ride in the same queue as a playlist's, so autoplay, Up next, every
+    // Next (page, fullscreen, lock screen) and autoplay on the TV treat them alike. They play
+    // in the order added, right after the video playing and ahead of whatever a playlist still
+    // has left: `queuedEnd` is the index just past the last one added, where the next one goes.
+    // Memory only, like the rest of the queue: closing the mini bar clears it, and a playlist,
+    // Shuffle or Shorts replaces it with a queue of their own.
+    private var queuedEnd = 0
+    // A queue advance is asking YouTube for its video: queueIndex has already moved onto it,
+    // while currentVideo is still the one it left.
+    private var resolvingNext = false
+
+    // What a queued video plays after: the video a queue advance is starting, else the TV's
+    // while casting, else the phone's. nil when nothing is playing.
+    var queueAnchor: Video? {
+        if resolvingNext, queueIndex < queue.count { return queue[queueIndex] }
+        let cast = CastController.shared
+        if cast.isActive { return cast.video }
+        return currentVideo
+    }
+
+    // Where the videos added by hand that are still to play sit in the queue. Empty when the
+    // queue has moved past them, or follows another video than `anchorId`.
+    private func queuedRange(after anchorId: String) -> Range<Int> {
+        guard queueIndex < queue.count, queue[queueIndex].id == anchorId else { return 0..<0 }
+        let lo = queueIndex + 1, hi = min(queuedEnd, queue.count)
+        return hi > lo ? lo..<hi : 0..<0
+    }
+
+    // How many videos added by hand are waiting.
+    var queuedCount: Int {
+        guard let a = queueAnchor else { return 0 }
+        return queuedRange(after: a.id).count
+    }
+
+    func isQueued(_ videoId: String) -> Bool {
+        guard let a = queueAnchor else { return false }
+        return queuedRange(after: a.id).contains(where: { queue[$0].id == videoId })
+    }
+
+    // Adds `video` behind the ones already added. False when nothing plays for it to follow,
+    // it is that video, or it is already waiting. A queue that follows another video (a
+    // playlist left for a related one) starts over from the one playing. When that one already
+    // played to its end with nothing after it, the added video starts at once — it would
+    // otherwise wait for an end that has been and gone.
+    @discardableResult
+    func enqueue(_ video: Video) -> Bool {
+        guard let anchor = queueAnchor, anchor.id != video.id, !isQueued(video.id) else { return false }
+        if queueIndex >= queue.count || queue[queueIndex].id != anchor.id {
+            queue = [anchor]
+            queueIndex = 0
+            queuedEnd = 0
+        }
+        let at = max(queueIndex + 1, min(queuedEnd, queue.count))
+        queue.insert(video, at: at)
+        queuedEnd = at + 1
+        DebugLog.log("VideoPlayer", "queued id=\(video.id) after=\(anchor.id) at=\(at) waiting=\(queuedCount)")
+        let cast = CastController.shared
+        if cast.isActive {
+            if cast.phase == .finished { cast.skipToNext(from: anchor.id) }
+        } else if currentVideo?.id == anchor.id, isFinished {
+            skipToNext(from: anchor.id)
+        }
+        return true
+    }
+
+    func removeFromQueue(_ videoId: String) {
+        guard let a = queueAnchor,
+              let i = queuedRange(after: a.id).first(where: { queue[$0].id == videoId }) else { return }
+        queue.remove(at: i)
+        queuedEnd -= 1
+        DebugLog.log("VideoPlayer", "unqueued id=\(videoId) waiting=\(queuedCount)")
+    }
+
+    // A video played by hand that the queue does not hold where it stands: it plays now, and
+    // the videos added by hand that were still waiting follow it, so playing something else
+    // does not lose them. With none waiting the queue is left alone (a playlist's goes stale,
+    // as it always has). Called for every start, by load() and CastController.cast; a queue
+    // advance, a recovery and a playlist start all find their video in place.
+    func carryQueue(into video: Video) {
+        guard queueIndex < queue.count, queue[queueIndex].id != video.id else { return }
+        let lo = queueIndex + 1, hi = min(queuedEnd, queue.count)
+        guard hi > lo else { return }
+        let waiting = queue[lo..<hi].filter { $0.id != video.id }
+        queue = [video] + waiting
+        queueIndex = 0
+        queuedEnd = queue.count
+        DebugLog.log("VideoPlayer", "queue carried into id=\(video.id) waiting=\(waiting.count)")
     }
 
     // The video queued after `videoId`, when `videoId` is the queue's current entry.
@@ -212,6 +306,8 @@ class VideoPlayer {
         // Must be read before currentVideo is reassigned below. A recovery reloads the SAME
         // video (quality is kept — that is the point); anything else is a new video.
         let isSameVideo = (currentVideo?.id == video.id)
+        // Played by hand over a queue that follows something else: the queue comes along.
+        if !isSameVideo { carryQueue(into: video) }
         // A recovery's reload carries on the stats of the stream it replaces.
         let continuesStats = recovering && isSameVideo
         // load() can hold the main thread for seconds on iOS 6 (see VideoPlayerVC.playTapped);
@@ -876,8 +972,10 @@ class VideoPlayer {
         let from = queue[queueIndex].id
         queueIndex += 1
         let next = queue[queueIndex]
+        resolvingNext = true
         StreamResolver.resolve(next) { [weak self] resolved in
             guard let self = self else { return }
+            self.resolvingNext = false
             // Bail if the queue changed or was cleared while resolving.
             guard !self.queue.isEmpty, self.queueIndex < self.queue.count,
                   self.queue[self.queueIndex].id == next.id else {

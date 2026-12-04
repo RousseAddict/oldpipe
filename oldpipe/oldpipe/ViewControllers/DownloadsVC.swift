@@ -109,6 +109,11 @@ class DownloadsVC: UIViewController, UITableViewDataSource, UITableViewDelegate 
         // portrait-locked in the pbxproj so autoresizing never triggers there.
         tableView.autoresizingMask = iPadFlexWidthHeight
         view.addSubview(tableView)
+        // A long press queues the row's video behind the one playing (QueueMenu).
+        HoldToQueue.attach(to: tableView, in: self) { [weak self] ip in
+            guard let list = self?.videos, ip.row < list.count else { return nil }
+            return list[ip.row]
+        }
         emptyView.frame = CGRect(x: 0, y: 0, width: w, height: tableView.bounds.height)
         tableView.addSubview(emptyView)
     }

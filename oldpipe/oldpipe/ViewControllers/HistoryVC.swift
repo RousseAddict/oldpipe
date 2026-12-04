@@ -53,6 +53,11 @@ class HistoryVC: UIViewController, UITableViewDataSource, UITableViewDelegate, U
         // portrait-locked in the pbxproj so autoresizing never triggers there.
         tableView.autoresizingMask = iPadFlexWidthHeight
         view.addSubview(tableView)
+        // A long press queues the row's video behind the one playing (QueueMenu).
+        HoldToQueue.attach(to: tableView, in: self) { [weak self] ip in
+            guard let list = self?.videos, ip.row < list.count else { return nil }
+            return list[ip.row]
+        }
 
         emptyView = EmptyStateView(mark: .history, title: "No history yet",
                                    body: "Videos you watch will show up here, with how far you got in each.")
