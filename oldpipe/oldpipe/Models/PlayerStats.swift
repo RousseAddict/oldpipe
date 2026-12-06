@@ -315,6 +315,7 @@ final class PlayerStats {
             switch s.kind {
             case .mp4:        route = "via proxy"; vURL = s.videoURL
             case .hls:        route = "HD transmux"; vURL = s.videoURL; aURL = s.audioURL
+            case .hdMP4:      route = "HD as one MP4"; vURL = s.videoURL; aURL = s.audioURL
             case .offlineHLS: route = "downloaded HD"; netSource = .none
             case .live:
                 route = "live HLS"

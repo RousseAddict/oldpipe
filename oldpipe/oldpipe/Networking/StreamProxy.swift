@@ -32,7 +32,7 @@ enum StreamMeter {
 // What a URL handed to the player stands for, for the player stats: the route and the
 // googlevideo URLs behind it (empty when there are none). See StreamProxy.source(for:).
 struct ProxySource {
-    enum Kind { case mp4, hls, offlineHLS, live }
+    enum Kind { case mp4, hls, offlineHLS, live, hdMP4 }
     let kind: Kind
     var videoURL = ""
     var audioURL = ""
@@ -473,6 +473,10 @@ final class StreamProxy: NSObject {
         }
         if parts[0] == "live", let s = liveSessions[parts[1]] {
             return ProxySource(kind: .live, liveHeight: s.height, liveFps: s.fps)
+        }
+        // Experiment: an HD pair served as one progressive MP4 (mp4URL).
+        if parts[0] == "mp4", let s = hlsSessions[parts[1]], s.progressive {
+            return ProxySource(kind: .hdMP4, videoURL: s.videoURL, audioURL: s.audioURL)
         }
         return nil
     }

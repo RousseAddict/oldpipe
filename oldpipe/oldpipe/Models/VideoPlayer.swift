@@ -15,9 +15,11 @@ class VideoPlayer {
 
     // Persistent layer — each VideoPlayerVC reattaches it into its own video container
     // (and the fullscreen overlay). Removing it from a superlayer does NOT stop audio.
-    // A PlayerHostLayer so a handover can show a second player through it (see handOver). The
-    // stats overlay rides on it as a sublayer too (StatsOverlay in PlayerStats.swift).
-    let layer = PlayerHostLayer()
+    // A plain AVPlayerLayer: the stats overlay rides on it as a sublayer (StatsOverlay in
+    // PlayerStats.swift). A Swift subclass of it crashed the app at launch on iOS 8.4.1.
+    // Experiment: a handover puts the MP4 player's own layer in its place (finishHandover), so
+    // it is read afresh from here each time, never kept.
+    private(set) var layer = AVPlayerLayer()
     private let stats = PlayerStats()
 
     private(set) var player: AVPlayer?
@@ -314,10 +316,8 @@ class VideoPlayer {
         // load() can hold the main thread for seconds on iOS 6 (see VideoPlayerVC.playTapped);
         // these timings say which step does it.
         let t0 = CFAbsoluteTimeGetCurrent()
-        // Experiment: a handover still under way gives way to this load, and one that finished
-        // left its player showing through the overlay — back into the layer itself below.
+        // Experiment: a handover still under way gives way to this load.
         cancelHandover("new load")
-        layer.overlay = nil
         configureAudioSession()
         let tAudio = CFAbsoluteTimeGetCurrent()
         // iOS 6 AVPlayer cannot replaceCurrentItem across content types (progressive MP4
@@ -348,8 +348,6 @@ class VideoPlayer {
             layer.player = p
             layer.videoGravity = AVLayerVideoGravity.resizeAspect
         }
-        // A finished handover took the layer's player away (see finishHandover).
-        if layer.player !== player { layer.player = player }
         let tPlayer = CFAbsoluteTimeGetCurrent()
         let newItem = AVPlayerItem(url: url)
         let tItem = CFAbsoluteTimeGetCurrent()
@@ -619,8 +617,8 @@ class VideoPlayer {
     // the MP4 had loaded and sought to the spot. Now the MP4 loads in a second AVPlayer, out of
     // sight, while the HLS one plays on. It is sought a little AHEAD of the playing position,
     // and when the HLS clock gets to where it landed, the second player is shown and started
-    // and the first stopped, on the same run-loop turn. It shows through its own layer, laid
-    // over the persistent one (PlayerHostLayer.overlay), until the next load puts it back there.
+    // and the first stopped, on the same run-loop turn. Its own layer waits hidden inside the
+    // shared one meanwhile, and at the swap takes that layer's place in whatever shows it.
     //
     // The seek is loose on the far side: the player lands on the first keyframe at or after the
     // asked time, where it can start decoding, and the swap waits for the HLS clock to get to
@@ -696,8 +694,16 @@ class VideoPlayer {
         let it = AVPlayerItem(url: u)
         let p = AVPlayer(playerItem: it)
         let l = AVPlayerLayer(player: p)
+        // Hidden inside the shared layer, so it is in the layer tree and gets its frames, at the
+        // shared layer's size. Only for these few seconds: a resize meanwhile is caught up at
+        // the swap.
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
         l.isHidden = true
-        layer.overlay = l
+        l.videoGravity = layer.videoGravity
+        l.frame = layer.bounds
+        layer.addSublayer(l)
+        CATransaction.commit()
         let h = Handover(player: p, item: it, layer: l, url: u, rate: rate, boost: boost)
         h.deadline = h.started + VideoPlayer.handoverLoadLimit
         handover = h
@@ -812,18 +818,31 @@ class VideoPlayer {
         if let r = h.rate { playbackRate = r }
         if h.boost { isBoosting = true }
         rateZeroTicks = 0
+        // The MP4 player's layer takes the shared layer's place — same parent, same spot among
+        // its siblings, same frame and gravity — in one transaction, so nothing shows between
+        // the two pictures. Pages, the mini bar and the stats box read `layer` afresh, and find
+        // the new one where the old one was.
+        let host = layer
         CATransaction.begin()
         CATransaction.setDisableActions(true)
+        h.layer.removeFromSuperlayer()
+        h.layer.videoGravity = host.videoGravity
+        h.layer.frame = host.frame
+        host.superlayer?.insertSublayer(h.layer, above: host)
         h.layer.isHidden = false
+        host.removeFromSuperlayer()
         CATransaction.commit()
+        layer = h.layer
         player = h.player
         item = h.item
         lastLoadWasHLS = false
         if wantsPlayback { h.player.rate = effectiveRate }
         old?.pause()
         old?.replaceCurrentItem(with: nil)
-        layer.player = nil
+        host.player = nil
         observeEnd(of: h.item)
+        // The stats go on, now describing the MP4 route.
+        if let v = currentVideo { stats.begin(video: v, url: h.url, isLocal: false, continuing: true) }
         lastTickSeconds = -1
         stalledTicks = 0
         resetTailWatch()
@@ -858,7 +877,8 @@ class VideoPlayer {
         handover = nil
         h.player.pause()
         h.player.replaceCurrentItem(with: nil)
-        if layer.overlay === h.layer { layer.overlay = nil }
+        h.layer.player = nil
+        h.layer.removeFromSuperlayer()
         StreamProxy.shared.closeSession(h.url)
     }
 
@@ -1597,32 +1617,6 @@ class VideoPlayer {
         default: break
         }
     }
-}
-
-// MARK: - PlayerHostLayer
-// The persistent layer (VideoPlayer.layer), which can carry a second player's layer over its
-// own picture. That is how a handover shows the MP4 player without swapping out the layer that
-// every page, the mini bar and fullscreen hold on to. The carried layer follows this one's
-// size and gravity, and is let go of when replaced or set to nil.
-final class PlayerHostLayer: AVPlayerLayer {
-    var overlay: AVPlayerLayer? {
-        didSet {
-            guard overlay !== oldValue else { return }
-            oldValue?.player = nil
-            oldValue?.removeFromSuperlayer()
-            guard let o = overlay else { return }
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            o.videoGravity = videoGravity
-            o.frame = CGRect(origin: .zero, size: bounds.size)
-            addSublayer(o)
-            CATransaction.commit()
-        }
-    }
-    // Set in the same transaction as this layer's own change, so a resize animates both alike.
-    override var bounds: CGRect { didSet { overlay?.frame = CGRect(origin: .zero, size: bounds.size) } }
-    override var frame: CGRect { didSet { overlay?.frame = CGRect(origin: .zero, size: bounds.size) } }
-    override var videoGravity: AVLayerVideoGravity { didSet { overlay?.videoGravity = videoGravity } }
 }
 
 // Tiny target wrapper so the repeating Timer doesn't retain the singleton via a selector.
