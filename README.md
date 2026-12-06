@@ -70,7 +70,7 @@ oldpipe follows the same principles as [NewPipe](https://newpipe.net) on Android
 ## Features
 
 **Browsing**
-- Search videos
+- Search videos and channels; channel results have a Subscribe button
 - Channel pages — Videos / Shorts / Playlists / About, with subscribe
 - YouTube playlists, opened from a channel's Playlists tab
 - Subscriptions feed on the home screen, plus a feed per channel group
@@ -101,7 +101,8 @@ oldpipe follows the same principles as [NewPipe](https://newpipe.net) on Android
 - Share links out to any app
 
 **Library (all local)**
-- Subscriptions, sortable into channel groups
+- Subscriptions: subscribe from Search, a channel page or the video page, and sort
+  them into channel groups
 - Playlists
 - Watch history
 - Downloads

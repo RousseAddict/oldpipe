@@ -66,10 +66,13 @@ extension UINavigationController {
         popToRootViewController(animated: true)
     }
 
-    func goSearch() {
+    // `channels`: on Search's Channels tab — the "Find channels" buttons of an empty feed and
+    // an empty Subscriptions page.
+    func goSearch(channels: Bool = false) {
         guard let root = viewControllers.first else { return }
         let search = viewControllers.first(where: { $0 is SearchVC }) as? SearchVC ?? SearchVC()
         search.focusOnAppear = true
+        if channels { search.showChannels() }
         // Animates as a pop when the Search page was already in the stack, a push when it is new.
         setViewControllers([root, search], animated: true)
     }

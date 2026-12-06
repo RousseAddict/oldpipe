@@ -42,7 +42,7 @@ class ChannelVC: UIViewController, UITableViewDataSource, UITableViewDelegate {
     private var headerView: UIView!
     private var avatarView: AsyncImageView!
     private var nameLabel: UILabel!
-    private var subscribeBtn: UIButton!
+    private var subscribeBtn: SubscribeButton!
 
     private var tabBar: UIView!
     private var tabButtons: [UIButton] = []
@@ -135,13 +135,11 @@ class ChannelVC: UIViewController, UITableViewDataSource, UITableViewDelegate {
         nameLabel.autoresizingMask = iPadFlexWidth
         headerView.addSubview(nameLabel)
 
-        subscribeBtn = UIButton(type: .custom)
-        subscribeBtn.frame = CGRect(x: 88, y: 52, width: 130, height: 30)
-        subscribeBtn.titleLabel?.font = UIFont.boldSystemFont(ofSize: 13)
-        subscribeBtn.layer.cornerRadius = 6
-        subscribeBtn.addTarget(self, action: #selector(toggleSubscribe), for: .touchUpInside)
+        // The shared Subscribe button (also on Search's channel rows and the video page), drawn
+        // wider here. Its channel is updated once the browse call brings the name and avatar.
+        subscribeBtn = SubscribeButton(frame: CGRect(x: 88, y: 52, width: 130, height: 30))
+        subscribeBtn.channel = Channel(id: channelId, name: channelName, thumbnailURL: avatarURL)
         headerView.addSubview(subscribeBtn)
-        refreshSubscribeButton()
 
         // Tab bar
         tabBar = UIView(frame: CGRect(x: 0, y: headerH, width: w, height: tabBarH))
@@ -275,31 +273,6 @@ class ChannelVC: UIViewController, UITableViewDataSource, UITableViewDelegate {
         tabIndicator.frame = CGRect(x: bw * CGFloat(selectedTab), y: tabBarH - 2, width: bw, height: 2)
     }
 
-    // MARK: - Subscribe
-
-    private func refreshSubscribeButton() {
-        guard subscribeBtn != nil else { return }
-        let subscribed = SubscriptionManager.isSubscribed(channelId)
-        if subscribed {
-            subscribeBtn.setTitle("Subscribed", for: .normal)
-            subscribeBtn.setTitleColor(UIColor(white: 0.7, alpha: 1), for: .normal)
-            subscribeBtn.backgroundColor = UIColor(white: 0.18, alpha: 1)
-        } else {
-            subscribeBtn.setTitle("Subscribe", for: .normal)
-            subscribeBtn.setTitleColor(.white, for: .normal)
-            subscribeBtn.backgroundColor = accent
-        }
-    }
-
-    @objc private func toggleSubscribe() {
-        if SubscriptionManager.isSubscribed(channelId) {
-            SubscriptionManager.unsubscribe(channelId)
-        } else {
-            SubscriptionManager.subscribe(Channel(id: channelId, name: channelName, thumbnailURL: avatarURL))
-        }
-        refreshSubscribeButton()
-    }
-
     // MARK: - Loading (Videos)
 
     private func loadVideos() {
@@ -327,6 +300,9 @@ class ChannelVC: UIViewController, UITableViewDataSource, UITableViewDelegate {
                 // Keep the stored subscription avatar fresh (heals blank icons elsewhere).
                 SubscriptionManager.updateThumbnail(channelId: self.channelId,
                                                     thumbnailURL: c.thumbnailURL, name: c.name)
+                // A subscribe from here on stores the name and avatar just learned.
+                self.subscribeBtn?.channel = Channel(id: self.channelId, name: self.channelName,
+                                                     thumbnailURL: self.avatarURL)
             }
             self.videosStatus?.isHidden = !vids.isEmpty
             if vids.isEmpty { self.videosStatus?.text = "No videos found" }

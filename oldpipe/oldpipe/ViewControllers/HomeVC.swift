@@ -882,10 +882,11 @@ class HomeVC: UIViewController, UITableViewDataSource, UITableViewDelegate {
         }
         let v = EmptyStateView(mark: .logo, title: "Your feed is empty",
                                body: shorts
-                                 ? "Subscribe to a few channels and their newest Shorts will show up here."
-                                 : "Subscribe to a few channels and their newest videos will show up here.",
+                                 ? "Search for a channel and tap Subscribe. Its newest Shorts will show up here."
+                                 : "Search for a channel and tap Subscribe. Its newest videos will show up here.",
                                buttonTitle: "Find channels", buttonImage: UIImage(named: "search"))
-        v.onButton = { [weak self] in self?.showSearch() }
+        // Search on its Channels tab, where every result has a Subscribe button.
+        v.onButton = { [weak self] in self?.navigationController?.goSearch(channels: true) }
         return v
     }
 

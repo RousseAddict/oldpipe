@@ -76,8 +76,11 @@ final class EmptyStateView: UIView {
         super.layoutSubviews()
         let w = bounds.width
         let textW = min(w - 64, 280)
-        let markS: CGFloat = compact ? 56 : 88
-        let markGap: CGFloat = compact ? 14 : 20
+        // Search's Videos/Channels tabs leave a 3.5" iPhone 112pt between them and the
+        // keyboard, so compact shrinks again there: mark, title and a one-line body in 105.
+        let short = compact && UIScreen.main.bounds.height < 568
+        let markS: CGFloat = compact ? (short ? 40 : 56) : 88
+        let markGap: CGFloat = compact ? (short ? 10 : 14) : 20
         let titleH = ceil(titleLabel.font.lineHeight)
         let bodyH = ceil(bodyLabel.sizeThatFits(CGSize(width: textW, height: .greatestFiniteMagnitude)).height)
         let btn = EmptyStateView.buttonSize
@@ -86,7 +89,7 @@ final class EmptyStateView: UIView {
 
         var y: CGFloat
         if compact {
-            y = 20
+            y = short ? 10 : 20
         } else {
             // Centred above the mini player bar, then lifted a little: dead centre reads low.
             let avail = bounds.height - EmptyStateView.miniPlayerH

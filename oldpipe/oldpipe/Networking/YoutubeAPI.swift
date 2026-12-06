@@ -138,38 +138,45 @@ class YoutubeAPI {
 
     // MARK: - Search
 
-    // completion: (videos, token for the next page — "" when there is none, nil when the
-    // request failed; the caller must keep the token it used on nil, or the list can never
-    // ask for that page again)
-    static func search(query: String, completion: @escaping ([Video], String?) -> Void) {
-        let payload = body(client: webClient, extra: ["query": query])
-        guard let jsonStr = toJSON(payload) else { completion([], nil); return }
+    // completion: (videos, channels, token for the next page — "" when there is none, nil when
+    // the request failed; the caller must keep the token it used on nil, or the list can never
+    // ask for that page again).
+    // A plain search lists videos, led by a channel when the words name one ("veritasium").
+    // `channelsOnly` asks for channels alone: Search's Channels tab ("cooking" → 20 channels).
+    static func search(query: String, channelsOnly: Bool = false,
+                       completion: @escaping ([Video], [Channel], String?) -> Void) {
+        var extra: [String: Any] = ["query": query]
+        // The "Type: Channel" filter, a base64 protobuf like every params value. The next-page
+        // token carries it, so searchContinuation needs no flag.
+        if channelsOnly { extra["params"] = "EgIQAg%3D%3D" }
+        let payload = body(client: webClient, extra: extra)
+        guard let jsonStr = toJSON(payload) else { completion([], [], nil); return }
         let url = "\(baseURL)/search?prettyPrint=false"
         // Search is always user-initiated — use the high-priority lane so it preempts
         // any in-flight background feed load (see CurlFetcher feedTurnstile).
         CurlFetcher.postJSON(url: url, body: jsonStr, headers: jsonHeaders,
                              userAgent: webUserAgent, timeout: 30, priority: true) { data in
-            guard let data = data else { completion([], nil); return }
+            guard let data = data else { completion([], [], nil); return }
             // Parse off main thread, on the interactive lane (search is always user-initiated).
             interactiveParseQueue.async {
                 let result = parseSearchResults(data)
-                AppQueue.main.async { completion(result.0, result.1) }
+                AppQueue.main.async { completion(result.0, result.1, result.2) }
             }
         }
     }
 
     // The next page of a search, from the token the previous page ended with. The token
     // carries the query, so none is sent. Same completion contract as search().
-    static func searchContinuation(token: String, completion: @escaping ([Video], String?) -> Void) {
+    static func searchContinuation(token: String, completion: @escaping ([Video], [Channel], String?) -> Void) {
         let payload = body(client: webClient, extra: ["continuation": token])
-        guard let jsonStr = toJSON(payload) else { completion([], nil); return }
+        guard let jsonStr = toJSON(payload) else { completion([], [], nil); return }
         let url = "\(baseURL)/search?prettyPrint=false"
         CurlFetcher.postJSON(url: url, body: jsonStr, headers: jsonHeaders,
                              userAgent: webUserAgent, timeout: 30, priority: true) { data in
-            guard let data = data else { completion([], nil); return }
+            guard let data = data else { completion([], [], nil); return }
             interactiveParseQueue.async {
                 let result = parseSearchContinuation(data)
-                AppQueue.main.async { completion(result.0, result.1) }
+                AppQueue.main.async { completion(result.0, result.1, result.2) }
             }
         }
     }
@@ -748,11 +755,11 @@ class YoutubeAPI {
 
     // MARK: - Search response parsing
 
-    // Returns (videos, next-page token — "" when there is none, nil when the response did
-    // not parse).
-    private static func parseSearchResults(_ data: Data) -> ([Video], String?) {
+    // Returns (videos, channels, next-page token — "" when there is none, nil when the
+    // response did not parse).
+    private static func parseSearchResults(_ data: Data) -> ([Video], [Channel], String?) {
         guard let root = try? JSONSerialization.jsonObject(with: data, options: []) as? [String: Any] else {
-            return ([], nil)
+            return ([], [], nil)
         }
 
         captureVisitorData(root)
@@ -768,27 +775,55 @@ class YoutubeAPI {
     // Pages after the first come back as an append action, not under `contents` — and under
     // onResponseReceivedCommands, where channel and playlist pages use ...Actions, so
     // parseContinuation cannot read them.
-    private static func parseSearchContinuation(_ data: Data) -> ([Video], String?) {
+    private static func parseSearchContinuation(_ data: Data) -> ([Video], [Channel], String?) {
         guard let root = try? JSONSerialization.jsonObject(with: data, options: []) as? [String: Any] else {
-            return ([], nil)
+            return ([], [], nil)
         }
         captureVisitorData(root)
         return searchPage(appendedItems(root["onResponseReceivedCommands"]))
     }
 
     // One page of search results, first or later: a list of item sections followed by the
-    // token for the next page. Only the sections' own videoRenderers are listed — Shorts
-    // shelves, "people also search for" cards and the like sit beside them and are left out.
-    private static func searchPage(_ sections: [[String: Any]]) -> ([Video], String?) {
+    // token for the next page. Only the sections' own videoRenderers and channelRenderers are
+    // listed — Shorts shelves, "people also search for" cards and the like sit beside them
+    // and are left out.
+    private static func searchPage(_ sections: [[String: Any]]) -> ([Video], [Channel], String?) {
         var results: [Video] = []
+        var channels: [Channel] = []
         for section in sections {
             guard let items = arr(dict(section["itemSectionRenderer"])?["contents"]) else { continue }
             for item in items {
-                guard let vr = dict(item["videoRenderer"]) else { continue }
-                if let v = videoFromRenderer(vr, fallbackChannelId: "") { results.append(v) }
+                if let vr = dict(item["videoRenderer"]) {
+                    if let v = videoFromRenderer(vr, fallbackChannelId: "") { results.append(v) }
+                } else if let cr = dict(item["channelRenderer"]), let c = channelFromRenderer(cr) {
+                    channels.append(c)
+                }
             }
         }
-        return (results, listToken(sections))
+        return (results, channels, listToken(sections))
+    }
+
+    // A channel in the search results. Its two counts are muddled since handles arrived:
+    // subscriberCountText holds the "@handle" and videoCountText the "21.5M subscribers"
+    // (probed 2026-12), so the count shown is whichever of the two mentions subscribers.
+    // The avatar URL comes protocol-relative ("//yt3.ggpht.com/...").
+    private static func channelFromRenderer(_ cr: [String: Any]) -> Channel? {
+        guard let id = str(cr["channelId"]), !id.isEmpty else { return nil }
+        let name = str(dict(cr["title"])?["simpleText"])
+            ?? (arr(dict(cr["title"])?["runs"])?.compactMap { str($0["text"]) }.joined() ?? "")
+        var avatar = str(arr(dict(cr["thumbnail"])?["thumbnails"])?.last?["url"]) ?? ""
+        if avatar.hasPrefix("//") { avatar = "https:" + avatar }
+        var channel = Channel(id: id, name: name, thumbnailURL: avatar)
+        for key in ["videoCountText", "subscriberCountText"] {
+            let field = dict(cr[key])
+            let text = str(field?["simpleText"])
+                ?? (arr(field?["runs"])?.compactMap { str($0["text"]) }.joined() ?? "")
+            if text.lowercased().contains("subscriber") {
+                channel.subscriberText = text
+                break
+            }
+        }
+        return channel
     }
 
     // Build a Video from a videoRenderer / gridVideoRenderer dict.

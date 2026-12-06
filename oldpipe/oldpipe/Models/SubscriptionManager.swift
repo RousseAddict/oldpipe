@@ -8,6 +8,14 @@ class SubscriptionManager {
 
     private static let defaultsKey = "subscribed_channels"
 
+    // Posted on the main thread whenever a channel is added or removed, so every Subscribe
+    // button on screen can follow (SubscribeButton). Not for an avatar/name refresh.
+    static let didChange = Notification.Name("SubscriptionManager.didChange")
+
+    private static func changed() {
+        NotificationCenter.default.post(name: didChange, object: nil)
+    }
+
     static func all() -> [Channel] {
         return rawList().compactMap { Channel.from(dict: $0) }
     }
@@ -24,6 +32,7 @@ class SubscriptionManager {
         list.insert(channel.toDict(), at: 0)
         UserDefaults.standard.set(list, forKey: defaultsKey)
         UserDefaults.standard.synchronize()
+        changed()
     }
 
     // Many at once (Settings → Import): the same result as subscribe() per channel, with one
@@ -37,6 +46,7 @@ class SubscriptionManager {
         }
         UserDefaults.standard.set(list, forKey: defaultsKey)
         UserDefaults.standard.synchronize()
+        changed()
     }
 
     // Refresh a stored channel's avatar/name from a fresh API result. No-op if the channel
@@ -62,12 +72,14 @@ class SubscriptionManager {
         list.removeAll { ($0["id"] as? String) == channelId }
         UserDefaults.standard.set(list, forKey: defaultsKey)
         UserDefaults.standard.synchronize()
+        changed()
     }
 
     // Remove all subscriptions (Settings → Reset All).
     static func clearAll() {
         UserDefaults.standard.removeObject(forKey: defaultsKey)
         UserDefaults.standard.synchronize()
+        changed()
     }
 
     private static func rawList() -> [[String: Any]] {

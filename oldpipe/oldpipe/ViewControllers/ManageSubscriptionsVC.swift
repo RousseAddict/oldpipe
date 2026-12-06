@@ -93,9 +93,9 @@ class ManageSubscriptionsVC: UIViewController, UITableViewDataSource, UITableVie
         view.addSubview(tableView)
 
         noSubsView = EmptyStateView(mark: .subscriptions, title: "No subscriptions yet",
-                                    body: "Subscribe on a channel's page and its new videos will fill your feed.",
+                                    body: "Search for a channel and tap Subscribe. Its new videos will fill your feed.",
                                     buttonTitle: "Find channels", buttonImage: UIImage(named: "search"))
-        noSubsView.onButton = { [weak self] in self?.navigationController?.goSearch() }
+        noSubsView.onButton = { [weak self] in self?.navigationController?.goSearch(channels: true) }
         emptyGroupView = EmptyStateView(mark: .subscriptions, title: "This group is empty",
                                         body: "Choose which of your channels belong in it.",
                                         buttonTitle: "Choose channels")

@@ -205,6 +205,7 @@ class VideoPlayerVC: UIViewController, UIActionSheetDelegate, UIAlertViewDelegat
     private var titleLabel: CopyableLabel?
     private var channelLabel: UILabel?
     private var chanBtn: UIButton?
+    private var subBtn: SubscribeButton?   // the channel line's Subscribe (layoutChannelLine)
     private var metaLabel: UILabel?
     private var videoContainer: UIView?
     private var tapCatcher: SeekTapView?
@@ -761,10 +762,9 @@ class VideoPlayerVC: UIViewController, UIActionSheetDelegate, UIAlertViewDelegat
         channelLabel?.textColor = newVideo.channelId.isEmpty
             ? UIColor(white: 0.6, alpha: 1)
             : Theme.accent
-        channelLabel?.frame = CGRect(x: padding, y: y, width: w - padding * 2, height: 20)
-        chanBtn?.frame = channelLabel?.frame ?? .zero
         chanBtn?.isHidden = newVideo.channelId.isEmpty
-        y += 24
+        subBtn?.channel = Channel(id: newVideo.channelId, name: newVideo.channelName, thumbnailURL: "")
+        y = layoutChannelLine(at: y, width: w, padding: padding)
 
         let meta = newVideo.metaLine
         metaLabel?.text = meta
@@ -1073,11 +1073,7 @@ class VideoPlayerVC: UIViewController, UIActionSheetDelegate, UIAlertViewDelegat
             titleL.frame = CGRect(x: padding, y: y, width: w - padding * 2, height: titleH)
             y += titleH + 8
         }
-        if let chL = channelLabel {
-            chL.frame = CGRect(x: padding, y: y, width: w - padding * 2, height: 20)
-            chanBtn?.frame = chL.frame
-            y += 24
-        }
+        y = layoutChannelLine(at: y, width: w, padding: padding)
         if let mL = metaLabel, !(mL.isHidden) {
             mL.frame = CGRect(x: padding, y: y, width: w - padding * 2, height: 18)
             y += 26
@@ -1206,19 +1202,23 @@ class VideoPlayerVC: UIViewController, UIActionSheetDelegate, UIAlertViewDelegat
             : Theme.accent
         channelL.font = UIFont.systemFont(ofSize: 14)
         channelL.text = video.channelName
-        channelL.frame = CGRect(x: padding, y: y, width: w - padding * 2, height: 20)
         sv.addSubview(channelL)
         channelLabel = channelL
         // Always create the tap target (stored so auto-advance can retarget/toggle it);
         // it's only enabled when we know the channel id.
         let cb = UIButton(type: .custom)
-        cb.frame = channelL.frame
         cb.backgroundColor = .clear
         cb.addTarget(self, action: #selector(channelTapped), for: .touchUpInside)
         cb.isHidden = video.channelId.isEmpty
         sv.addSubview(cb)
         chanBtn = cb
-        y += 24
+        // Subscribe without a detour through the channel page (issue #37). No avatar here:
+        // the feed fills a subscription's avatar in on its next load.
+        let sb = SubscribeButton(frame: CGRect(origin: .zero, size: SubscribeButton.size))
+        sb.channel = Channel(id: video.channelId, name: video.channelName, thumbnailURL: "")
+        sv.addSubview(sb)
+        subBtn = sb
+        y = layoutChannelLine(at: y, width: w, padding: padding)
 
         // Meta (duration + published + views, or LIVE + viewers)
         let meta = video.metaLine
@@ -1331,6 +1331,27 @@ class VideoPlayerVC: UIViewController, UIActionSheetDelegate, UIAlertViewDelegat
         upNextLabel = unLabel
 
         relayout()
+    }
+
+    // The channel line: the channel's name (red, opens its page) and, when the channel is
+    // known, its Subscribe button at the right end, the name centred on it. Returns the y
+    // below the line. For the first layout, an autoplay advance in place and the iOS 7/8
+    // width relayout alike.
+    private func layoutChannelLine(at y: CGFloat, width w: CGFloat, padding: CGFloat) -> CGFloat {
+        guard let chL = channelLabel else { return y }
+        let known = !video.channelId.isEmpty
+        subBtn?.isHidden = !known
+        guard known, let sb = subBtn else {
+            chL.frame = CGRect(x: padding, y: y, width: w - padding * 2, height: 20)
+            chanBtn?.frame = chL.frame
+            return y + 24
+        }
+        let bs = SubscribeButton.size
+        sb.frame = CGRect(x: w - padding - bs.width, y: y, width: bs.width, height: bs.height)
+        let nameW = max(0, sb.frame.minX - 10 - padding)
+        chL.frame = CGRect(x: padding, y: y + floor((bs.height - 20) / 2), width: nameW, height: 20)
+        chanBtn?.frame = CGRect(x: padding, y: y, width: nameW, height: bs.height)
+        return y + bs.height + 6
     }
 
     @objc private func channelTapped() {

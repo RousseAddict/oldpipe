@@ -7,6 +7,8 @@ struct Channel {
     // Transient: the channel's "About" text. Populated from the browse response,
     // not persisted (toDict/from(dict:) omit it — subscriptions don't need it).
     var channelDescription: String = ""
+    // Transient: "21.5M subscribers", as a search result gives it. Not persisted either.
+    var subscriberText: String = ""
 
     func toDict() -> [String: Any] {
         return ["id": id, "name": name, "thumbnailURL": thumbnailURL]
