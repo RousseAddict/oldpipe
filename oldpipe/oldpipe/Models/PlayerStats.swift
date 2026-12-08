@@ -2,7 +2,7 @@ import UIKit
 import AVFoundation
 
 // MARK: - Player stats ("stats for nerds", issue #40)
-// Settings > Debug > Player Stats lays five lines over the video, refreshed once a second by
+// Settings > Diagnostics > Player Stats lays five lines over the video, refreshed once a second by
 // VideoPlayer's ticker:
 //
 //   136 720p avc1.4d401f 30fps + 140 mp4a.40.2 · HD transmux

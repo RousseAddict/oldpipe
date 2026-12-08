@@ -1122,7 +1122,7 @@ class VideoPlayer {
 
     // MARK: - Ticker (now-playing + resume persistence, independent of any VC)
 
-    // Settings > Debug > Player Stats was switched: show or take down the overlay now rather
+    // Settings > Diagnostics > Player Stats was switched: show or take down the overlay now rather
     // than at the next tick.
     func statsSettingChanged() { stats.settingChanged() }
 

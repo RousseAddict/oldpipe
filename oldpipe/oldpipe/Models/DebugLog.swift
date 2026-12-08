@@ -3,7 +3,7 @@ import UIKit
 // MARK: - DebugLog
 // Opt-in in-memory breadcrumb trail for diagnosing the "video won't play from Home" class
 // of bugs, which fail SILENTLY on iOS 6 (no crash dialog, no error surfaced to the user —
-// see the iOS 6 gotchas in CLAUDE.md). Settings > Debug has a toggle; when off, log(_:_:)
+// see the iOS 6 gotchas in CLAUDE.md). Settings > Diagnostics has a toggle; when off, log(_:_:)
 // is a single Bool check (the @autoclosure message is never even built), so there is no
 // steady-state cost on iPhone 4S. When on, callers sprinkled through the playback pipeline
 // (HomeVC tap -> YoutubeAPI.getStreams -> StreamResolver -> StreamProxy -> VideoPlayer/AVPlayerItem

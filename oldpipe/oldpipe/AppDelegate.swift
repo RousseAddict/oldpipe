@@ -219,7 +219,7 @@ enum AppSettings {
 
     // Off by default. When on, DebugLog.log(_:_:) records breadcrumbs through the playback
     // pipeline (Home tap -> stream resolution -> proxy -> AVPlayerItem status) so a user
-    // hitting "video won't play" can copy a trace from Settings > Debug instead of us having
+    // hitting "video won't play" can copy a trace from Settings > Diagnostics instead of us having
     // to reproduce it blind.
     static var debugLoggingEnabled: Bool {
         get { UserDefaults.standard.bool(forKey: debugLoggingKey) }
