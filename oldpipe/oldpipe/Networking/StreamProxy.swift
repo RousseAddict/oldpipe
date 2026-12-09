@@ -1203,10 +1203,12 @@ final class StreamProxy: NSObject {
     // (`forPlayback` false), and again from its HLS stream's first playlist request and whenever
     // mp4Readiness is not ready and nothing may be reading (a stream change stopped it). A no-op
     // when ready or running. One pair at a time: a new one stops the last, except that a page
-    // never stops a video being played.
+    // never stops a video being played. Never with "Play HD as MP4" off, whoever asks: an HLS
+    // session opened while it was on may still ask for its playlist after.
     func prepareMP4(videoURL: String, audioURL: String, videoIndexEnd: Int64, audioIndexEnd: Int64,
                     forPlayback: Bool = true) {
-        guard let key = StreamProxy.pairKey(videoURL, videoIndexEnd, audioURL, audioIndexEnd),
+        guard AppSettings.mp4SpeedTestEnabled,
+              let key = StreamProxy.pairKey(videoURL, videoIndexEnd, audioURL, audioIndexEnd),
               !layoutOnDisk(key) else { return }
         lock.lock()
         if layoutCache.contains(where: { $0.key == key }) { lock.unlock(); return }
@@ -1233,6 +1235,18 @@ final class StreamProxy: NSObject {
         DebugLog.log("StreamProxy", "mp4 prep \(p.total == 0 ? "start" : "resume at \(p.done)/\(p.total)")"
             + (forPlayback ? "" : " (page open)"))
         StreamProxy.prepQueues[0].async { StreamProxy.shared.prepFirst(p) }
+    }
+
+    // The switch was turned off (VideoPlayer.mp4ExperimentSwitchedOff): the reading under way
+    // ends at its readers' next batch, as a failed one does, and lays nothing out.
+    func stopMP4Prep() {
+        lock.lock()
+        let p = prep
+        prep = nil
+        p?.failed = "experiment switched off"
+        let at = p.map { "\($0.done)/\($0.total)" }
+        lock.unlock()
+        if let at = at { DebugLog.log("StreamProxy", "mp4 prep stopped at \(at) moofs: experiment switched off") }
     }
 
     // On the first queue: the heads (from headCache when the HLS stream already read them) and

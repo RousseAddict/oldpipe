@@ -243,10 +243,23 @@ enum AppSettings {
 
     private static let mp4SpeedTestKey = "mp4_speed_test_enabled"
 
-    // Experiment, off by default: plays >360p as one MP4 instead of HLS, which iOS 5/6 AVPlayer
-    // will run off normal speed. A download is converted to a flat .mp4 (see MP4SpeedTest); a
-    // stream starts as HLS and moves to one progressive MP4 served by StreamProxy at the first
-    // speed pick or hold (see VideoPlayerVC.switchToMP4, MP4StreamLayout).
+    // "Play HD as MP4" (Settings > Diagnostics). Experiment, off by default: plays >360p as one
+    // MP4 instead of HLS, which iOS 5/6 AVPlayer will run off normal speed. A download is
+    // converted to a flat .mp4 (see MP4SpeedTest); a stream's MP4 index is read in the
+    // background, and once it is in the stream plays as one progressive MP4 served by
+    // StreamProxy, moving over without a gap if it had started as HLS (VideoPlayer.handOver,
+    // MP4StreamLayout).
+    //
+    // Off, the app does what main does: nothing of the experiment runs, reads or logs. Every way
+    // in reads this, directly or through one of:
+    //   VideoPlayer.mp4RouteWanted    (also iOS 5/6 only) StreamResolver and VideoPlayerVC.playHLS
+    //                                 pick the MP4 route; the page opening reads the index
+    //   VideoPlayer.experimentOn      the rate-caps and speed-check debug lines
+    //   VideoPlayerVC.mp4Candidate    speed picks, holds and the watch that moves a stream over
+    //   MP4SpeedTest.applies          a download played as a flat .mp4
+    //   StreamProxy.prepareMP4        refuses to read an index
+    // Turned off, what is under way stops (VideoPlayer.mp4ExperimentSwitchedOff); a video
+    // already playing as MP4 plays on until the next load.
     static var mp4SpeedTestEnabled: Bool {
         get { UserDefaults.standard.bool(forKey: mp4SpeedTestKey) }
         set {

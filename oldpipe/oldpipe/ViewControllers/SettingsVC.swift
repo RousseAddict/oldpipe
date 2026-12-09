@@ -593,6 +593,7 @@ class SettingsVC: UIViewController, UIGestureRecognizerDelegate, UIAlertViewDele
 
     @objc private func mp4TestSwitchChanged(_ sender: UISwitch) {
         AppSettings.mp4SpeedTestEnabled = sender.isOn
+        if !sender.isOn { VideoPlayer.shared.mp4ExperimentSwitchedOff() }
     }
 
     @objc private func copyDebugTapped() {

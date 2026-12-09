@@ -449,7 +449,7 @@ class VideoPlayer {
                 p.seek(to: CMTimeMakeWithSeconds(pendingResume, preferredTimescale: 600))
             }
             if let v = currentVideo { HistoryManager.record(v) }
-            DebugLog.log("VideoPlayer", "rate caps on ready: \(rateCapsText())")
+            if VideoPlayer.experimentOn { DebugLog.log("VideoPlayer", "rate caps on ready: \(rateCapsText())") }
         }
         wantsPlayback = true
         p.rate = effectiveRate
@@ -514,8 +514,8 @@ class VideoPlayer {
     // flag is consulted only past it. canPlaySlowForward IS the right property for the sub-1.0
     // options, so that one still decides.
     // QA1772 only holds from iOS 7 on, though: before it, canPlayFastForward covers EVERY rate
-    // above 1.0 (AVPlayerItem.h), so on iOS 5/6 a false is a real refusal. Not acted on yet —
-    // the "rate caps" debug lines below record what each item says until a device settles it.
+    // above 1.0 (AVPlayerItem.h), so on iOS 5/6 a false is a real refusal. Not acted on here —
+    // with "Play HD as MP4" on, the "rate caps" debug lines below record what each item says.
     // Before the item is ready neither flag is meaningful, so assume it is allowed.
     func supportsRate(_ rate: Float) -> Bool {
         guard let it = item, it.status == .readyToPlay else { return true }
@@ -537,7 +537,9 @@ class VideoPlayer {
 
     @discardableResult
     func setPlaybackRate(_ rate: Float) -> Bool {
-        DebugLog.log("VideoPlayer", "speed " + String(format: "%.2f", rate) + " asked, rate caps: \(rateCapsText())")
+        if VideoPlayer.experimentOn {
+            DebugLog.log("VideoPlayer", "speed " + String(format: "%.2f", rate) + " asked, rate caps: \(rateCapsText())")
+        }
         guard !isLiveStream else { return false }
         guard supportsRate(rate) else {
             DebugLog.log("VideoPlayer", "rate \(rate) unsupported by item (hls=\(lastLoadWasHLS))")
@@ -583,6 +585,19 @@ class VideoPlayer {
 
     // Experiment: HD streams belong on the MP4 route here ("Play HD as MP4" on, iOS 5/6).
     static var mp4RouteWanted: Bool { return AppSettings.mp4SpeedTestEnabled && osMajor < 7 }
+
+    // "Play HD as MP4" on, on any iOS: what the experiment's diagnostics (rateCapsText,
+    // measureSpeed) wait for. Off, this class behaves and logs as on main.
+    static var experimentOn: Bool { return AppSettings.mp4SpeedTestEnabled }
+
+    // The switch was turned off: what the experiment has under way stops — a handover, and the
+    // reading of an MP4 index in the background. A video already playing as one MP4 plays on as
+    // it is; the next load goes the way main does.
+    func mp4ExperimentSwitchedOff() {
+        cancelHandover("experiment switched off")
+        speedWindow = nil
+        StreamProxy.shared.stopMP4Prep()
+    }
 
     // Seconds the current item holds past the playing position, 0 when it says nothing.
     // loadedTimeRanges is iOS 4; the CoreMedia C calls keep clear of the Swift overlay.
@@ -1001,7 +1016,9 @@ class VideoPlayer {
 
     // Runs every tick, and right after anything that changes the asked speed, which closes the
     // window there: a hold is shorter than 5 s, and a window spanning two speeds reads neither.
+    // Only with the experiment on.
     private func measureSpeed() {
+        guard VideoPlayer.experimentOn else { speedWindow = nil; return }
         let asked: Float = (wantsPlayback && player != nil) ? effectiveRate : 1.0
         let now = CFAbsoluteTimeGetCurrent(), media = currentSeconds
         if let w = speedWindow {
