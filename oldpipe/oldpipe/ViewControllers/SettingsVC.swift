@@ -8,7 +8,8 @@ import UIKit
 //   Home          Shorts on Home
 //   Backup        Export, Import
 //   Storage       cache size + Reset Cache, Reset All
-//   Diagnostics   Debug Log, Player Stats, HD as MP4 (experiment), Crash Log, App Folder
+//   Diagnostics   Debug Log, Player Stats, Crash Log, App Folder
+//   Experiments   Play HD as MP4
 //
 // It used to be one form ~2000 pt tall (five or six screens on a 4S) that built the export
 // JSON and scanned the thumbnail cache on every open, even to change a caption size. Now only
@@ -33,7 +34,7 @@ import UIKit
 class SettingsVC: UIViewController, UIGestureRecognizerDelegate, UIAlertViewDelegate, UIActionSheetDelegate {
 
     enum Page: Int {
-        case root, playback, captions, home, backup, storage, diagnostics
+        case root, playback, captions, home, backup, storage, diagnostics, experiments
 
         var title: String {
             switch self {
@@ -44,6 +45,7 @@ class SettingsVC: UIViewController, UIGestureRecognizerDelegate, UIAlertViewDele
             case .backup: return "Backup"
             case .storage: return "Storage"
             case .diagnostics: return "Diagnostics"
+            case .experiments: return "Experiments"
             }
         }
 
@@ -64,6 +66,8 @@ class SettingsVC: UIViewController, UIGestureRecognizerDelegate, UIAlertViewDele
                 return "Thumbnails and the Home feed are saved on the device so pages load faster. Clearing them is safe: they download again as you browse."
             case .diagnostics:
                 return "Tools for reporting a problem. Nothing is sent anywhere: logs stay on the device until you copy one and share it yourself."
+            case .experiments:
+                return "Features still being tried out. Each is off by default, and turned off the app works as usual."
             }
         }
     }
@@ -72,7 +76,7 @@ class SettingsVC: UIViewController, UIGestureRecognizerDelegate, UIAlertViewDele
     private static let groups: [(label: String, pages: [Page])] = [
         ("WATCHING", [.playback, .captions, .home]),
         ("YOUR DATA", [.backup, .storage]),
-        ("ADVANCED", [.diagnostics])
+        ("ADVANCED", [.diagnostics, .experiments])
     ]
 
     private let page: Page
@@ -202,6 +206,7 @@ class SettingsVC: UIViewController, UIGestureRecognizerDelegate, UIAlertViewDele
         case .backup:      buildBackup(at: &y, width: contentW, pad: pad)
         case .storage:     buildStorage(at: &y, width: contentW, pad: pad)
         case .diagnostics: buildDiagnostics(at: &y, screenWidth: w, width: contentW, pad: pad)
+        case .experiments: buildExperiments(at: &y, screenWidth: w, width: contentW, pad: pad)
         }
 
         scrollView.contentSize = CGSize(width: w, height: y + 80)   // +80 covers mini player bar
@@ -237,6 +242,8 @@ class SettingsVC: UIViewController, UIGestureRecognizerDelegate, UIAlertViewDele
         case .diagnostics:
             return (AppSettings.debugLoggingEnabled ? "Logging on" : "Logging off")
                  + (AppSettings.playerStats ? dot + "Stats on" : "")
+        case .experiments:
+            return AppSettings.mp4SpeedTestEnabled ? "HD as MP4 on" : "Off"
         }
     }
 
@@ -430,12 +437,6 @@ class SettingsVC: UIViewController, UIGestureRecognizerDelegate, UIAlertViewDele
                      isOn: AppSettings.playerStats,
                      action: #selector(statsSwitchChanged(_:)),
                      at: &y, screenWidth: w, width: width, pad: pad)
-
-        addSwitchRow(subtitle: "Experiment, for playback speed in 480p-1080p on iOS 5/6. A download plays as one MP4 file, converted on first play (as much space again). A stream's MP4 index is read from when its page opens (seconds to a minute) and kept: once it is in, the stream plays as MP4, moving over by itself if it had already started.",
-                     label: "Play HD as MP4",
-                     isOn: AppSettings.mp4SpeedTestEnabled,
-                     action: #selector(mp4TestSwitchChanged(_:)),
-                     at: &y, screenWidth: w, width: width, pad: pad)
         y += 16
 
         // The crash log is separate from the debug log above: always recorded, written straight
@@ -480,6 +481,16 @@ class SettingsVC: UIViewController, UIGestureRecognizerDelegate, UIAlertViewDele
         scrollView.addSubview(copyFolder)
         copyFolderBtn = copyFolder
         y += 44
+    }
+
+    // Each switch here is one experiment, off by default; off, the app does what it does without
+    // it (the contract is spelled out on AppSettings.mp4SpeedTestEnabled).
+    private func buildExperiments(at y: inout CGFloat, screenWidth w: CGFloat, width: CGFloat, pad: CGFloat) {
+        addSwitchRow(subtitle: "For playback speed in 480p-1080p on iOS 5/6. A download plays as one MP4 file, converted on first play (as much space again). A stream's MP4 index is read from when its page opens (seconds to a minute) and kept: once it is in, the stream plays as MP4, moving over by itself if it had already started.",
+                     label: "Play HD as MP4",
+                     isOn: AppSettings.mp4SpeedTestEnabled,
+                     action: #selector(mp4TestSwitchChanged(_:)),
+                     at: &y, screenWidth: w, width: width, pad: pad)
     }
 
     // MARK: - Preferences
@@ -591,11 +602,6 @@ class SettingsVC: UIViewController, UIGestureRecognizerDelegate, UIAlertViewDele
         VideoPlayer.shared.statsSettingChanged()
     }
 
-    @objc private func mp4TestSwitchChanged(_ sender: UISwitch) {
-        AppSettings.mp4SpeedTestEnabled = sender.isOn
-        if !sender.isOn { VideoPlayer.shared.mp4ExperimentSwitchedOff() }
-    }
-
     @objc private func copyDebugTapped() {
         UIPasteboard.general.string = DebugLog.exportText()
         flash(copyDebugBtn, "Copied \u{2713}", revertTo: "Copy Debug Log")
@@ -617,6 +623,13 @@ class SettingsVC: UIViewController, UIGestureRecognizerDelegate, UIAlertViewDele
     @objc private func clearDebugTapped() {
         DebugLog.clear()
         debugCountLabel?.text = "0 log entries"
+    }
+
+    // MARK: - Experiments
+
+    @objc private func mp4TestSwitchChanged(_ sender: UISwitch) {
+        AppSettings.mp4SpeedTestEnabled = sender.isOn
+        if !sender.isOn { VideoPlayer.shared.mp4ExperimentSwitchedOff() }
     }
 
     // MARK: - Cache size

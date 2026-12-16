@@ -500,7 +500,7 @@ class DownloadManager {
 // progressive MP4, every higher tier is local HLS. This separates the two without touching the
 // streaming path. A finished HD download's bundle is remuxed by MP4Remuxer — the original DASH
 // samples, nothing re-encoded — into one flat .mp4, and the video page plays that file while
-// Settings > Debug > "Play HD Downloads as MP4" is on. Switched off, the same download plays as
+// Settings > Experiments > "Play HD as MP4" is on. Switched off, the same download plays as
 // HLS again, so both forms of the same media can be compared on one device.
 enum MP4SpeedTest {
 

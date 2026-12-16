@@ -243,7 +243,7 @@ enum AppSettings {
 
     private static let mp4SpeedTestKey = "mp4_speed_test_enabled"
 
-    // "Play HD as MP4" (Settings > Diagnostics). Experiment, off by default: plays >360p as one
+    // "Play HD as MP4" (Settings > Experiments). Experiment, off by default: plays >360p as one
     // MP4 instead of HLS, which iOS 5/6 AVPlayer will run off normal speed. A download is
     // converted to a flat .mp4 (see MP4SpeedTest); a stream's MP4 index is read in the
     // background, and once it is in the stream plays as one progressive MP4 served by
