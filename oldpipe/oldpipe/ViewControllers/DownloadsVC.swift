@@ -22,6 +22,7 @@ class DownloadsVC: UIViewController, UITableViewDataSource, UITableViewDelegate 
     private struct RowState: Equatable {
         var downloads: [String: Bool] = [:]   // in-flight id → has files on disk
         var exports: Set<String> = []
+        var jobs: [String: String] = [:]      // queued / running / paused / failed, per id
     }
 
     private lazy var tableView: UITableView = {
@@ -86,6 +87,7 @@ class DownloadsVC: UIViewController, UITableViewDataSource, UITableViewDelegate 
         var s = RowState()
         for id in DownloadManager.downloadingIds() { s.downloads[id] = DownloadManager.fileExists(id) }
         for v in videos where PhotoExporter.shared.isBusy(v.id) { s.exports.insert(v.id) }
+        s.jobs = DownloadManager.jobStates()
         return s
     }
 
@@ -240,14 +242,13 @@ class DownloadsVC: UIViewController, UITableViewDataSource, UITableViewDelegate 
         let exportText = PhotoExporter.shared.statusText(video.id)
         let sz = sizeText[video.id] ?? ""
         let status: String
-        if isDownloading {
-            status = "Downloading \(Int(DownloadManager.progress(for: video.id) * 100))%"
+        if let s = DownloadManager.statusText(for: video.id) {
+            // A queued, running, paused or failed download: "Downloading 34%", "Queued • 2nd",
+            // "Paused • 40%", "Refused by YouTube". A stopped one also says what it has so far.
+            status = s + (isDownloading || sz.isEmpty ? "" : " (\(sz))")
         } else if isPartial {
-            // A download YouTube stopped serving (OfflineDownloader's 403 rule) says so: it is
-            // not broken, and retrying later resumes it from the last segment written.
-            let what = OfflineDownloader.wasRefused(video.id) ? "Refused by YouTube, retry later"
-                                                              : "Incomplete"
-            status = what + (sz.isEmpty ? "" : " (\(sz))")
+            // A partial download with no job: one left from before the queue existed.
+            status = "Incomplete" + (sz.isEmpty ? "" : " (\(sz))")
         } else if let t = exportText {
             status = t   // "Saving 34%" while exporting, "Saved to Photos ✓" after
         } else {

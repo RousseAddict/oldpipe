@@ -313,6 +313,8 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
 
         // Required for lock-screen / headset transport controls (routed via PlayerWindow).
         UIApplication.shared.beginReceivingRemoteControlEvents()
+        // Downloads still queued, or cut off mid-transfer, when the app last ended carry on.
+        DownloadManager.restoreQueue()
         CrashLog.mark("didFinishLaunching: OK")
         return true
     }
@@ -519,6 +521,8 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
         // The Chromecast connection rarely survives a suspension: rejoin what the TV is playing
         // (or, on a cold launch, the cast that was on when iOS killed the app).
         CastController.shared.appDidBecomeActive()
+        // A download queue that iOS stopped when the background time ran out starts again.
+        DownloadManager.appBecameActive()
     }
 
     func applicationDidEnterBackground(_ application: UIApplication) {

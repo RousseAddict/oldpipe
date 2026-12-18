@@ -50,6 +50,45 @@ enum StreamTiers {
     }
 }
 
+// MARK: - StreamPick
+// Which of a player answer's streams serves which purpose — for the same reason as StreamTiers:
+// the video page and the download queue both pick from a streams list, and the queue re-picks
+// from a FRESH list whenever a download is retried or resumed after a relaunch. Two copies of
+// these rules would sooner or later pick different streams for the same "720p".
+enum StreamPick {
+    // The muxed stream to play/download/cast directly, or nil when the answer carries none.
+    // Fallbacks are restricted to progressive formats: an adaptive match would be video-only
+    // and play silently.
+    static func preferred(_ streams: [VideoStream]) -> VideoStream? {
+        return streams.first { $0.itag == StreamTiers.muxed360 }
+            ?? streams.first { $0.isProgressive && $0.mimeType.contains("mp4") && !$0.mimeType.contains("av01") }
+            ?? streams.first { $0.isProgressive && $0.mimeType.contains("video") }
+            ?? streams.first { $0.isProgressive }
+    }
+
+    // The DASH audio track backing every HLS quality. indexEnd > 0 = fMP4 with a sidx head.
+    static func audioForHLS(_ streams: [VideoStream]) -> VideoStream? {
+        return streams.first { $0.itag == StreamTiers.audio && $0.indexEnd > 0 }
+    }
+
+    // Video-only H.264 streams the transmux pipeline can serve, ascending quality (480p, 720p,
+    // 1080p). Empty when the audio track is missing (no way to mux). 360p (itag 134) joins
+    // only when the answer has no muxed format — otherwise it would duplicate the muxed 360p.
+    static func hlsOptions(_ streams: [VideoStream]) -> [VideoStream] {
+        guard audioForHLS(streams) != nil else { return [] }
+        var tags = StreamTiers.h264
+        if preferred(streams) == nil { tags.insert(StreamTiers.base360, at: 0) }
+        return tags.compactMap { tag in
+            streams.first { $0.itag == tag && $0.indexEnd > 0 && $0.mimeType.contains("avc1") }
+        }
+    }
+
+    // What a stream is called in the quality and download menus ("720p", "720p60").
+    static func label(_ s: VideoStream) -> String {
+        return s.quality.isEmpty ? "itag \(s.itag)" : s.quality
+    }
+}
+
 struct ResolvedStream {
     let url: URL
     let isLocal: Bool

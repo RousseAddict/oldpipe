@@ -23,7 +23,8 @@ private let curlProgressCallback: @convention(c) (UnsafeMutableRawPointer?, Int6
     let box = Unmanaged<CurlDownloadBox>.fromOpaque(clientp).takeUnretainedValue()
     if box.shouldAbort() { return 1 }   // non-zero makes libcurl abort the transfer
     guard dltotal > 0, box.progressHandler != nil else { return 0 }
-    let progress = Float(dlnow) / Float(dltotal)
+    // A resumed transfer only reports the part it is fetching; the bytes already on disk count.
+    let progress = Float(box.offset + dlnow) / Float(box.offset + dltotal)
     // libcurl lands here on every pass of its transfer loop — many times a second on Wi-Fi —
     // and each hop to main is a wakeup the UI pays for while the user scrolls. Every screen
     // shows a whole percent, so only a new one is sent: at most ~100 per download.
@@ -37,6 +38,7 @@ private let curlProgressCallback: @convention(c) (UnsafeMutableRawPointer?, Int6
 private class CurlDownloadBox {
     var fileHandle: FileHandle?
     var bytesReceived: Int64 = 0
+    var offset: Int64 = 0   // bytes already in the file when a resumed transfer started
     var progressHandler: ((Float) -> Void)?
     var shouldAbort: () -> Bool = { false }
     var lastSentPercent = -1   // touched only by the progress callback, on the transfer's thread
@@ -325,9 +327,14 @@ class CurlFetcher {
     // handle: cancel() stops the transfer at its next progress tick (about once a second, but
     // none come during a DNS lookup), and the completion reports failure — even when the
     // transfer had already finished, so a cancelled download is never handed on as complete.
+    //
+    // `resume`: continue from the bytes already in `outputPath` (a Range request), and keep the
+    // partial file when the transfer fails or is cancelled, so the next attempt continues it.
+    // Without it a failure deletes the file, which is what the exporters' temporary copies want.
     @discardableResult
     static func downloadToFile(url: String,
                                outputPath: String,
+                               resume: Bool = false,
                                progress: ((Float) -> Void)?,
                                completion: @escaping (Bool) -> Void) -> CurlFetcher {
         let fetcher = CurlFetcher()
@@ -337,7 +344,8 @@ class CurlFetcher {
             // rule, so a download's handshake doesn't land on top of the player's.
             feedTurnstile.wait(); feedTurnstile.signal()
             let ok = !fetcher.isCancelled
-                && fetcher.syncDownload(url: url, outputPath: outputPath, progress: progress)
+                && fetcher.syncDownload(url: url, outputPath: outputPath, resume: resume,
+                                        progress: progress)
             AppQueue.main.async { release(fetcher); completion(ok && !fetcher.isCancelled) }
         }
         return fetcher
@@ -403,12 +411,27 @@ class CurlFetcher {
         return buf as Data
     }
 
-    private func syncDownload(url: String, outputPath: String, progress: ((Float) -> Void)?) -> Bool {
+    private func syncDownload(url: String, outputPath: String, resume: Bool,
+                              progress: ((Float) -> Void)?) -> Bool {
         _ = CurlFetcher.curlGlobalInit
         let h = curl_bridge_init(); defer { curl_bridge_cleanup(h) }
-        FileManager.default.createFile(atPath: outputPath, contents: nil, attributes: nil)
+        // NSNumber-boxed read: a direct `as? Int64` returns nil on the 5.1.5 runtime (iOS 6).
+        var offset: Int64 = 0
+        if resume, let attrs = try? FileManager.default.attributesOfItem(atPath: outputPath),
+           let n = (attrs[.size] as? NSNumber)?.int64Value {
+            offset = n
+        }
+        if offset == 0 {
+            FileManager.default.createFile(atPath: outputPath, contents: nil, attributes: nil)
+        }
         guard let fh = FileHandle(forWritingAtPath: outputPath) else { return false }
+        if offset > 0 {
+            fh.seekToEndOfFile()
+            "Range: bytes=\(offset)-".withCString { curl_bridge_add_header(h, $0) }
+            DebugLog.log("Curl", "download resuming at \(offset) bytes")
+        }
         let box = CurlDownloadBox(); box.fileHandle = fh; box.progressHandler = progress
+        box.offset = offset
         box.shouldAbort = { self.isCancelled }
         let boxPtr = Unmanaged.passUnretained(box).toOpaque()
         url.withCString { curl_bridge_set_url(h, $0) }
@@ -423,10 +446,20 @@ class CurlFetcher {
         curl_bridge_set_progress_fn(h, curlProgressCallback, boxPtr)
         let rc = curl_bridge_perform(h)
         fh.closeFile()
-        guard rc == 0 else { try? FileManager.default.removeItem(atPath: outputPath); return false }
         let code = curl_bridge_response_code(h)
-        guard code == 200 || code == 206 else {
-            try? FileManager.default.removeItem(atPath: outputPath); return false
+        // A resumed transfer must come back 206. A 200 is the whole file again, now appended
+        // after the part already there, and a 416 means the range did not fit the file: either
+        // way the file can no longer be trusted, so it goes and the next attempt starts over.
+        if offset > 0 && (code == 200 || code == 416) {
+            DebugLog.log("Curl", "download resume answered HTTP \(code) — starting over next time")
+            try? FileManager.default.removeItem(atPath: outputPath)
+            return false
+        }
+        guard rc == 0, code == 200 || code == 206 else {
+            // Kept for the next attempt when resuming: a dropped connection or an expired url
+            // (403) leaves good bytes behind.
+            if !resume { try? FileManager.default.removeItem(atPath: outputPath) }
+            return false
         }
         return box.bytesReceived > 0
     }

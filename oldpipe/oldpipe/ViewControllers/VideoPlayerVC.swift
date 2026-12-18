@@ -3468,33 +3468,15 @@ class VideoPlayerVC: UIViewController, UIActionSheetDelegate, UIAlertViewDelegat
     // The muxed stream to play/download/cast directly, or nil when the player response carries
     // none (the IOS fallback client is adaptive-only). Fallbacks are restricted to progressive
     // formats: an adaptive match would be video-only and play silently.
-    private func preferredStream() -> VideoStream? {
-        // Prefer muxed 360p MP4 (itag 18) — plays on AVPlayer, small, castable.
-        return streams.first { $0.itag == StreamTiers.muxed360 }
-            ?? streams.first { $0.isProgressive && $0.mimeType.contains("mp4") && !$0.mimeType.contains("av01") }
-            ?? streams.first { $0.isProgressive && $0.mimeType.contains("video") }
-            ?? streams.first { $0.isProgressive }
-    }
+    // The rules live in StreamPick, shared with the download queue (which re-picks from fresh
+    // streams on a retry); these keep the page's call sites short.
+    private func preferredStream() -> VideoStream? { return StreamPick.preferred(streams) }
 
     // MARK: - HLS quality selection (>360p via local transmux)
 
-    // The DASH audio track backing every HLS quality. indexEnd > 0 = fMP4 with a sidx head.
-    private func audioStreamForHLS() -> VideoStream? {
-        return streams.first { $0.itag == StreamTiers.audio && $0.indexEnd > 0 }
-    }
+    private func audioStreamForHLS() -> VideoStream? { return StreamPick.audioForHLS(streams) }
 
-    // Video-only H.264 streams the transmux pipeline can serve, ascending quality
-    // (480p, 720p, 1080p). Empty when the audio track is missing (no way to mux).
-    // 360p (itag 134) joins the list only when the response has no muxed format to play
-    // directly — otherwise it would duplicate the sheet's hardcoded "360p" row.
-    private func hlsQualityOptions() -> [VideoStream] {
-        guard audioStreamForHLS() != nil else { return [] }
-        var tags = StreamTiers.h264
-        if preferredStream() == nil { tags.insert(StreamTiers.base360, at: 0) }
-        return tags.compactMap { tag in
-            streams.first { $0.itag == tag && $0.indexEnd > 0 && $0.mimeType.contains("avc1") }
-        }
-    }
+    private func hlsQualityOptions() -> [VideoStream] { return StreamPick.hlsOptions(streams) }
 
     // Settings > Default Video Quality. Steps DOWN from the user's preferred tier through
     // 720p/480p if the exact match isn't available for this video, so playback still starts
@@ -3595,9 +3577,7 @@ class VideoPlayerVC: UIViewController, UIActionSheetDelegate, UIAlertViewDelegat
     // YouTube's own qualityLabel already distinguishes the frame rate — the 60fps tiers come
     // back as "720p60"/"1080p60", the 30fps ones as plain "720p" — so the rows need no extra
     // marker of their own, even for a video whose ladder switches frame rate partway up.
-    private func qualityLabel(_ s: VideoStream) -> String {
-        return s.quality.isEmpty ? "itag \(s.itag)" : s.quality
-    }
+    private func qualityLabel(_ s: VideoStream) -> String { return StreamPick.label(s) }
 
     // Check-mark prefix for the row matching the current selection.
     private func mark(_ label: String) -> String {
@@ -4067,46 +4047,13 @@ class VideoPlayerVC: UIViewController, UIActionSheetDelegate, UIAlertViewDelegat
 
     // One downloadable tier: either the muxed progressive stream (copied byte-for-byte) or a
     // video-only H.264 tier that OfflineDownloader transmuxes against the DASH audio track.
-    private struct DownloadChoice {
-        let label: String           // "720p", "Audio only"
-        let stream: VideoStream
-        let isProgressive: Bool
-        let isAudioOnly: Bool
-        let estimatedBytes: Int64
-    }
+    // Everything this video can be saved as, ascending — see DownloadChoice, which the download
+    // queue also uses to find the same tier again in fresh streams.
+    private func downloadChoices() -> [DownloadChoice] { return DownloadChoice.videoChoices(streams) }
 
-    // Everything this video can be saved as, ascending. The progressive stream comes first
-    // because it is the cheapest and the only one that lands as a plain .mp4; the HLS tiers
-    // follow in StreamTiers order. Empty = nothing downloadable (streams not loaded yet, or an
-    // adaptive-only response with no audio track to mux against).
-    private func downloadChoices() -> [DownloadChoice] {
-        var out: [DownloadChoice] = []
-        if let p = preferredStream() {
-            out.append(DownloadChoice(label: qualityLabel(p), stream: p, isProgressive: true,
-                                      isAudioOnly: false, estimatedBytes: p.contentLength))
-        }
-        if let audio = audioStreamForHLS() {
-            for s in hlsQualityOptions() {
-                // A transmuxed TS carries the video + audio payload plus MPEG-TS framing
-                // (188-byte packets, PES headers, PAT/PMT) — about 5% over the DASH pair.
-                let raw = s.contentLength + audio.contentLength
-                let est = raw > 0 ? Int64(Double(raw) * 1.05) : 0
-                out.append(DownloadChoice(label: qualityLabel(s), stream: s, isProgressive: false,
-                                          isAudioOnly: false, estimatedBytes: est))
-            }
-        }
-        return out
-    }
-
-    // The audio-only choice, when this video publishes a transmuxable audio track. Listed in
-    // its own Format section rather than among the qualities: it is a different KIND of
-    // download, and mixing it into a resolution ladder reads as "audio is a quality below 360p".
-    private func audioDownloadChoice() -> DownloadChoice? {
-        guard let audio = audioStreamForHLS() else { return nil }
-        let est = audio.contentLength > 0 ? Int64(Double(audio.contentLength) * 1.05) : 0
-        return DownloadChoice(label: "Audio only", stream: audio, isProgressive: false,
-                              isAudioOnly: true, estimatedBytes: est)
-    }
+    // The audio-only choice, listed in its own section: a different KIND of download, not a
+    // resolution below 360p.
+    private func audioDownloadChoice() -> DownloadChoice? { return DownloadChoice.audioChoice(streams) }
 
     // Which row opens selected: whatever was confirmed last time. An exact label match first,
     // so "Audio only" and "720p60" both come back as themselves; otherwise the closest tier at
@@ -4327,25 +4274,24 @@ class VideoPlayerVC: UIViewController, UIActionSheetDelegate, UIAlertViewDelegat
             return
         }
 
-        downloadBtn?.setTitle("Downloading...", for: .normal)
-        statusLabel?.text = "Downloading \(choice.label)..."
-        statusLabel?.isHidden = false
-
-        if choice.isAudioOnly {
-            DownloadManager.startAudioDownload(video, audioStream: choice.stream,
-                                               quality: choice.label, captions: captions)
-        } else if choice.isProgressive {
-            DownloadManager.startDownload(video, url: choice.stream.url,
-                                          quality: choice.label, captions: captions)
-        } else if let audio = audioStreamForHLS() {
-            DownloadManager.startHLSDownload(video, videoStream: choice.stream,
-                                             audioStream: audio, quality: choice.label,
-                                             captions: captions)
-        } else {
+        // An HLS tier needs the audio track to mux against; DownloadChoice only offers one when
+        // it exists, so this is a guard against a streams list that changed under the picker.
+        let audio = choice.isProgressive || choice.isAudioOnly ? nil : audioStreamForHLS()
+        if !choice.isProgressive && !choice.isAudioOnly && audio == nil {
             statusLabel?.text = "Download failed \u{2022} no audio track"
+            statusLabel?.isHidden = false
             updateDownloadButton()
             return
         }
+
+        // The queue runs one download at a time; this one may wait behind another.
+        let waiting = DownloadManager.hasRunningDownload()
+        downloadBtn?.setTitle(waiting ? "Queued" : "Downloading...", for: .normal)
+        statusLabel?.text = waiting ? "\(choice.label) queued \u{2022} it starts when the current one ends"
+                                    : "Downloading \(choice.label)..."
+        statusLabel?.isHidden = false
+
+        DownloadManager.enqueue(video, choice: choice, audio: audio, captions: captions)
         observeDownload()
     }
 
@@ -4442,6 +4388,10 @@ class VideoPlayerVC: UIViewController, UIActionSheetDelegate, UIAlertViewDelegat
 
     // "Downloading 45%...", or "Downloading 45%, then Photos" once a Save When Done is queued.
     private func downloadingTitle() -> String {
+        // Waiting its turn in the download queue: no percentage yet.
+        if DownloadManager.isQueued(video.id) {
+            return PhotoExporter.shared.isPending(video.id) ? "Queued, then Photos" : "Queued"
+        }
         let pct = Int(DownloadManager.progress(for: video.id) * 100)
         return PhotoExporter.shared.isPending(video.id) ? "Downloading \(pct)%, then Photos"
                                                         : "Downloading \(pct)%..."
@@ -4454,8 +4404,12 @@ class VideoPlayerVC: UIViewController, UIActionSheetDelegate, UIAlertViewDelegat
         let t = Timer(timeInterval: 0.5, target: BlockTarget { [weak self] in
             guard let self = self else { return }
             if DownloadManager.isDownloading(self.video.id) {
-                let pct = Int(DownloadManager.progress(for: self.video.id) * 100)
-                self.statusLabel?.text = "Downloading \(pct)%..."
+                if let wait = DownloadManager.queueText(for: self.video.id) {
+                    self.statusLabel?.text = wait   // "Queued • 2nd"
+                } else {
+                    let pct = Int(DownloadManager.progress(for: self.video.id) * 100)
+                    self.statusLabel?.text = "Downloading \(pct)%..."
+                }
                 self.statusLabel?.isHidden = false
                 self.downloadBtn?.setTitle(self.downloadingTitle(), for: .normal)
                 return
@@ -4472,7 +4426,9 @@ class VideoPlayerVC: UIViewController, UIActionSheetDelegate, UIAlertViewDelegat
                 if PhotoExporter.shared.isBusy(self.video.id) { self.observePhotoExport() }
             } else {
                 self.hideSpinner()
-                self.statusLabel?.text = "Download failed"
+                // Why, when the queue knows ("Refused by YouTube", "Connection lost"...), and
+                // "Paused" for a download stopped on purpose.
+                self.statusLabel?.text = DownloadManager.stoppedText(for: self.video.id) ?? "Download failed"
                 self.statusLabel?.isHidden = false
                 self.playBtn?.isHidden = false
                 self.updateDownloadButton()

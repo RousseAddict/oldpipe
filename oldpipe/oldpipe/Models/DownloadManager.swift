@@ -1,4 +1,4 @@
-import Foundation
+import UIKit
 
 // MARK: - DownloadManager
 // Persists downloaded videos to Documents/downloads/<id>.mp4 and tracks metadata
@@ -72,18 +72,6 @@ class DownloadManager {
         guard let entry = rawList().first(where: { ($0["id"] as? String) == videoId }) else { return false }
         if let n = entry["complete"] as? NSNumber { return n.boolValue }
         return true
-    }
-
-    // Register metadata after a successful download (most-recent first, de-duplicated).
-    static func register(_ video: Video) {
-        store(video, complete: true)
-    }
-
-    // Register a started-but-unfinished download so it shows in DownloadsVC while in
-    // progress (and remains visible, flagged incomplete, if it fails midway).
-    static func registerPartial(_ video: Video) {
-        if isComplete(video.id) { return }   // don't downgrade an already-complete entry
-        store(video, complete: false)
     }
 
     // The quality an entry was downloaded at ("360p", "720p"...), "" for entries written before
@@ -175,99 +163,402 @@ class DownloadManager {
         return n
     }
 
-    // MARK: - Download lifecycle (manager-owned, so a transfer survives navigation)
-
-    // id → latest progress 0..1 for an in-flight download. Touched only on the main thread
-    // (CurlFetcher dispatches both its progress and completion callbacks to main), so no lock.
-    private static var inFlight: [String: Float] = [:]
-    // id → the transfer behind an in-flight progressive download, so it can be stopped
-    // mid-file. Main thread only, like inFlight.
-    private static var progressiveTransfers: [String: CurlFetcher] = [:]
-
-    static func isDownloading(_ videoId: String) -> Bool { return inFlight[videoId] != nil }
-    static func downloadingIds() -> [String] { return Array(inFlight.keys) }
-    static func progress(for videoId: String) -> Float { return inFlight[videoId] ?? 0 }
-
-    // Owns the whole transfer + completion. Because the manager (not a VC) holds the
-    // completion, the download still registers as complete after you navigate away.
-    // No-op if this id is already downloading.
-    static func startDownload(_ video: Video, url: String, quality: String = "360p",
-                              captions: [CaptionTrack] = []) {
-        if inFlight[video.id] != nil { return }
-        let path = filePath(for: video.id)
-        removeFiles(video.id)             // drop an HLS bundle left by a previous quality
-        OfflineDownloader.saveCaptionsOnly(captions, for: video.id)
-        store(video, complete: false, quality: quality, audioOnly: false)  // visible (Incomplete) while in progress
-        inFlight[video.id] = 0
-        progressiveTransfers[video.id] = CurlFetcher.downloadToFile(url: url, outputPath: path, progress: { p in
-            inFlight[video.id] = p
-        }) { success in
-            inFlight[video.id] = nil
-            progressiveTransfers[video.id] = nil
-            // On failure the entry stays, flagged incomplete — but the partial file is gone
-            // (syncDownload deletes it), so the entry no longer lists.
-            if success { register(video) }
-            PhotoExporter.shared.downloadFinished(video, success: success)
-        }
-    }
-
-    // >360p download: hands off to OfflineDownloader, which transmuxes the DASH video+audio
-    // pair into downloads/<id>/ segment by segment. Same ownership rule as startDownload — the
-    // manager holds the completion, so the transfer survives navigating away from the player.
+    // MARK: - Download queue (manager-owned, so a transfer survives navigation)
     //
-    // Re-downloading at a DIFFERENT quality wipes the old bundle first (its segments belong to
-    // another itag and would be silently reused by the resume check). Re-downloading at the
-    // SAME quality deliberately keeps them: that is the resume path.
-    static func startHLSDownload(_ video: Video, videoStream: VideoStream, audioStream: VideoStream,
-                                 quality: String, captions: [CaptionTrack] = []) {
-        if inFlight[video.id] != nil { return }
-        if qualityLabel(for: video.id) != quality {
-            removeFiles(video.id)
-        } else {
-            try? FileManager.default.removeItem(atPath: filePath(for: video.id))
-        }
-        store(video, complete: false, quality: quality, audioOnly: false)
-        inFlight[video.id] = 0
-        OfflineDownloader.start(video: video, videoStream: videoStream, audioStream: audioStream,
-                                captions: captions,
-                                progress: { p in
-            inFlight[video.id] = p
-        }) { success in
-            inFlight[video.id] = nil
-            if success { store(video, complete: true, quality: quality, audioOnly: false) }
-            PhotoExporter.shared.downloadFinished(video, success: success)
+    // Every download is a job, and the jobs run ONE AT A TIME, in the order they were asked for.
+    // HLS downloads always took turns (OfflineDownloader has one serial queue) while each waiting
+    // one claimed "Downloading 0%"; a 360p one ran beside them. Now every kind waits its turn in
+    // the open — "Queued • 2nd" — which on an iPhone 4S is also the only sane way to run them.
+    //
+    // A job is kept in UserDefaults (`download_jobs`) until it completes or is deleted, so the
+    // queue outlives the app: a download cut off by a quit, a crash or iOS ending the background
+    // time is back in line at the next launch and carries on from what is on disk.
+    //
+    // A job stores the QUALITY it was asked for, not urls: googlevideo urls expire and can be
+    // refused. Its first run uses the streams the video page handed over; any later run — a
+    // retry, a resume after a relaunch — asks innertube again and finds the same tier in the
+    // fresh answer (DownloadChoice.find), so a retry never reuses what just failed.
+    //
+    // Main thread only, like everything else here: OfflineDownloader and CurlFetcher report
+    // progress and completion on main.
+
+    enum JobState: String { case queued, running, paused, failed }
+    enum JobKind: String { case progressive, hls, audio }
+
+    // How the transfer being stopped should end: paused by the user, put back in line because
+    // iOS took the background time away, or dropped because the download was deleted.
+    private enum Stop { case none, pause, requeue, drop }
+
+    private final class Job {
+        let video: Video
+        let quality: String          // "720p", "360p", "Audio only"
+        let kind: JobKind
+        var captionKeys: [String]    // CaptionTrack.key: tracks are found again in a fresh answer
+        var state: JobState
+        var note = ""                // why it failed, for the row and the video page
+        var progress: Float = 0
+        var stopping = Stop.none
+        // Memory only: the streams the video page had when the download was asked for. Used by
+        // the first run; dropped on a failure so a retry asks for fresh ones.
+        var handover: (stream: VideoStream, audio: VideoStream?, captions: [CaptionTrack])?
+
+        init(video: Video, quality: String, kind: JobKind, captionKeys: [String], state: JobState) {
+            self.video = video; self.quality = quality; self.kind = kind
+            self.captionKeys = captionKeys; self.state = state
         }
     }
 
-    // Audio-only download (itag 140). Same bundle shape as a video download — the entry's
-    // dl_audio flag is what tells playback to keep the artwork on screen.
-    static func startAudioDownload(_ video: Video, audioStream: VideoStream, quality: String,
-                                   captions: [CaptionTrack] = []) {
-        if inFlight[video.id] != nil { return }
-        // Any previous download of this video held different content (video, or another
-        // bitrate), so its segments must not be reused by the resume check.
-        if qualityLabel(for: video.id) != quality || !isAudioOnly(video.id) {
-            removeFiles(video.id)
+    private static let jobsKey = "download_jobs"
+    private static var jobs: [Job] = loadJobs()
+    private static var runningId: String?
+    // id → the transfer behind a running 360p download, so it can be stopped mid-file.
+    private static var progressiveTransfers: [String: CurlFetcher] = [:]
+    // iOS ended the background time: nothing starts again until the app is in front.
+    private static var heldUntilActive = false
+    private static var backgroundTask = UIBackgroundTaskIdentifier.invalid
+
+    private static func job(_ videoId: String) -> Job? {
+        return jobs.first { $0.video.id == videoId }
+    }
+
+    // MARK: Asking about a download
+
+    // Queued or running — "on its way". A paused or failed one is not: the video page offers it
+    // again (the same quality resumes it), as it did a partial download before the queue.
+    static func isDownloading(_ videoId: String) -> Bool {
+        guard let j = job(videoId) else { return false }
+        return j.state == .queued || j.state == .running
+    }
+
+    static func isQueued(_ videoId: String) -> Bool { return job(videoId)?.state == .queued }
+    static func hasRunningDownload() -> Bool { return runningId != nil }
+    static func downloadingIds() -> [String] { return jobs.filter { isDownloading($0.video.id) }.map { $0.video.id } }
+    static func progress(for videoId: String) -> Float { return job(videoId)?.progress ?? 0 }
+
+    // The state of every job, for a list that rebuilds its rows when one changes.
+    static func jobStates() -> [String: String] {
+        var out: [String: String] = [:]
+        for j in jobs { out[j.video.id] = j.state.rawValue }
+        return out
+    }
+
+    // "Queued • 2nd" while waiting its turn (the running download is 1st), nil otherwise.
+    static func queueText(for videoId: String) -> String? {
+        guard let j = job(videoId), j.state == .queued else { return nil }
+        var ahead = runningId == nil ? 0 : 1
+        for other in jobs {
+            if other === j { break }
+            if other.state == .queued { ahead += 1 }
         }
-        store(video, complete: false, quality: quality, audioOnly: true)
-        inFlight[video.id] = 0
-        OfflineDownloader.startAudio(video: video, audioStream: audioStream, captions: captions,
-                                     progress: { p in
-            inFlight[video.id] = p
-        }) { success in
-            inFlight[video.id] = nil
-            if success { store(video, complete: true, quality: quality, audioOnly: true) }
+        return ahead == 0 ? "Queued \u{2022} next" : "Queued \u{2022} \(ordinal(ahead + 1))"
+    }
+
+    // Why a download that is not on its way stopped: "Paused • 40%", or the failure reason.
+    static func stoppedText(for videoId: String) -> String? {
+        guard let j = job(videoId) else { return nil }
+        switch j.state {
+        case .paused: return j.progress > 0 ? "Paused \u{2022} \(Int(j.progress * 100))%" : "Paused"
+        case .failed: return j.note.isEmpty ? "Download failed" : j.note
+        default:      return nil
         }
     }
 
-    // Stop an in-flight download, of either kind. Its completion still runs, reporting failure
-    // (even if the transfer had just finished), so a cancelled download is never registered as
-    // complete. OfflineDownloader is told either way: for a 360p download it is the one
-    // fetching the captions.
+    // The status line of a download that is not finished: "Downloading 34%", "Queued • 2nd",
+    // "Paused • 40%", "Refused by YouTube". nil = no job (finished, or a partial download from
+    // before the queue existed).
+    static func statusText(for videoId: String) -> String? {
+        guard let j = job(videoId) else { return nil }
+        if j.state == .running { return "Downloading \(Int(j.progress * 100))%" }
+        return queueText(for: videoId) ?? stoppedText(for: videoId)
+    }
+
+    private static func ordinal(_ n: Int) -> String {
+        let tens = n % 100
+        if tens >= 11 && tens <= 13 { return "\(n)th" }
+        switch n % 10 {
+        case 1:  return "\(n)st"
+        case 2:  return "\(n)nd"
+        case 3:  return "\(n)rd"
+        default: return "\(n)th"
+        }
+    }
+
+    // MARK: Asking for a download
+
+    // Put a download in the queue: `choice` from the video page's picker, `audio` the track an
+    // HLS tier muxes against (nil otherwise), `captions` the ticked tracks.
+    //
+    // The same download asked for again carries on from what is on disk (a partial HLS bundle
+    // keeps its segments, a partial 360p file its bytes); another quality or kind replaces it,
+    // and its files go first — the resume check would otherwise silently reuse segments of the
+    // wrong itag.
+    static func enqueue(_ video: Video, choice: DownloadChoice, audio: VideoStream?,
+                        captions: [CaptionTrack]) {
+        let id = video.id
+        // A transfer of this video is still unwinding from a delete; starting now would write
+        // into the files it may yet touch.
+        if runningId == id && job(id) == nil { return }
+        let kind: JobKind = choice.isAudioOnly ? .audio : (choice.isProgressive ? .progressive : .hls)
+        if let j = job(id) {
+            if j.state == .queued || j.state == .running { return }
+            if j.quality == choice.label && j.kind == kind {
+                j.handover = (choice.stream, audio, captions)
+                j.captionKeys = captions.map { $0.key }
+                resume(id)
+                return
+            }
+            jobs.removeAll { $0 === j }
+        }
+
+        let onDisk = self.kind(for: id)
+        let same = qualityLabel(for: id) == choice.label && isAudioOnly(id) == (kind == .audio)
+            && !(kind == .progressive && onDisk == .hls) && !(kind != .progressive && onDisk == .progressive)
+        if !same {
+            removeFiles(id)
+        }
+        store(video, complete: false, quality: choice.label, audioOnly: kind == .audio)
+
+        let j = Job(video: video, quality: choice.label, kind: kind,
+                    captionKeys: captions.map { $0.key }, state: .queued)
+        j.handover = (choice.stream, audio, captions)
+        jobs.append(j)
+        saveJobs()
+        DebugLog.log("Downloads", "queued id=\(id) \(choice.label) \(kind.rawValue)"
+            + (same && onDisk != .none ? " (resuming what is on disk)" : "")
+            + (runningId == nil ? "" : " — waits for \(runningId ?? "")"))
+        pump()
+    }
+
+    // Stop a download without losing it: a running one stops at its next progress tick (~1 s)
+    // and keeps what it wrote; a queued one just steps out of line.
+    static func pause(_ videoId: String) {
+        guard let j = job(videoId) else { return }
+        switch j.state {
+        case .queued:
+            j.state = .paused
+            saveJobs()
+            DebugLog.log("Downloads", "paused id=\(videoId) (was queued)")
+        case .running:
+            j.stopping = .pause
+            stopTransfer(videoId)
+        default:
+            break
+        }
+    }
+
+    // Back in line — Resume for a paused download, Retry for a failed one. It keeps its place
+    // in the order it was first asked for.
+    static func resume(_ videoId: String) {
+        guard let j = job(videoId), j.state == .paused || j.state == .failed else { return }
+        j.state = .queued
+        j.note = ""
+        saveJobs()
+        DebugLog.log("Downloads", "resumed id=\(videoId) \(j.quality)")
+        pump()
+    }
+
+    // Take a download out of the queue altogether (DownloadManager.remove, Reset All). A running
+    // one is stopped; its completion still comes back, and until it has, nothing else starts —
+    // so no other transfer runs while the files below are being deleted.
     static func cancelDownload(_ videoId: String) {
-        guard inFlight[videoId] != nil else { return }
+        guard let j = job(videoId) else { return }
+        jobs.removeAll { $0 === j }
+        saveJobs()
+        if runningId == videoId {
+            j.stopping = .drop
+            stopTransfer(videoId)
+        }
+        DebugLog.log("Downloads", "removed id=\(videoId) from the queue")
+    }
+
+    // Both kinds are told: for a 360p download OfflineDownloader is the one fetching captions.
+    private static func stopTransfer(_ videoId: String) {
         progressiveTransfers[videoId]?.cancel()
         OfflineDownloader.cancel(videoId)
+    }
+
+    // MARK: App lifecycle
+
+    // At launch: downloads left queued (or cut off mid-transfer) by the last run carry on. A few
+    // seconds late, so the first one does not compete with Home's feed for the network.
+    static func restoreQueue() {
+        let waiting = jobs.filter { $0.state == .queued }.count
+        guard waiting > 0 else { return }
+        DebugLog.log("Downloads", "\(waiting) download(s) left from last time — continuing shortly")
+        let t = Timer(timeInterval: 4, target: QueueTimerTarget { pump() },
+                      selector: #selector(QueueTimerTarget.fire), userInfo: nil, repeats: false)
+        RunLoop.main.add(t, forMode: .common)
+    }
+
+    // Back in front after iOS ended the background time: the queue starts again.
+    static func appBecameActive() {
+        guard heldUntilActive else { return }
+        heldUntilActive = false
+        pump()
+    }
+
+    // MARK: Running the queue
+
+    // Start the next queued download if none is running.
+    private static func pump() {
+        guard runningId == nil, !heldUntilActive else { return }
+        guard let next = jobs.first(where: { $0.state == .queued }) else {
+            endBackgroundTask()
+            return
+        }
+        run(next)
+    }
+
+    private static func run(_ j: Job) {
+        let id = j.video.id
+        runningId = id
+        j.state = .running
+        j.note = ""
+        j.stopping = .none
+        saveJobs()
+        beginBackgroundTask()
+        DebugLog.log("Downloads", "start id=\(id) \(j.quality)"
+            + (j.handover == nil ? " — asking YouTube for fresh links" : ""))
+
+        if let h = j.handover {
+            transfer(j, stream: h.stream, audio: h.audio, captions: h.captions)
+            return
+        }
+        YoutubeAPI.getStreams(videoId: id) { streams, _, _, failure, captions in
+            // Paused or deleted while the links were being asked for.
+            guard j.stopping == .none else { finish(j, ok: false); return }
+            guard let pick = DownloadChoice.find(j.quality, kind: j.kind, in: streams) else {
+                let why = !streams.isEmpty ? "\(j.quality) is no longer offered"
+                        : (failure.isEmpty ? OfflineDownloader.connectionText : failure)
+                finish(j, ok: false, note: why)
+                return
+            }
+            transfer(j, stream: pick.stream, audio: pick.audio,
+                     captions: captions.filter { j.captionKeys.contains($0.key) })
+        }
+    }
+
+    private static func transfer(_ j: Job, stream: VideoStream, audio: VideoStream?,
+                                 captions: [CaptionTrack]) {
+        let id = j.video.id
+        let progress: (Float) -> Void = { p in j.progress = p }
+        switch j.kind {
+        case .progressive:
+            // Captions ride on OfflineDownloader's queue; the media on CurlFetcher's.
+            OfflineDownloader.saveCaptionsOnly(captions, for: id)
+            progressiveTransfers[id] = CurlFetcher.downloadToFile(url: stream.url,
+                                                                  outputPath: filePath(for: id),
+                                                                  resume: true,
+                                                                  progress: progress) { ok in
+                progressiveTransfers[id] = nil
+                finish(j, ok: ok, note: OfflineDownloader.connectionText)
+            }
+        case .hls:
+            guard let a = audio else {
+                finish(j, ok: false, note: OfflineDownloader.unreadableText)
+                return
+            }
+            OfflineDownloader.start(video: j.video, videoStream: stream, audioStream: a,
+                                    captions: captions, progress: progress) { ok in
+                finish(j, ok: ok, note: OfflineDownloader.failureNote(id) ?? OfflineDownloader.connectionText)
+            }
+        case .audio:
+            OfflineDownloader.startAudio(video: j.video, audioStream: stream, captions: captions,
+                                         progress: progress) { ok in
+                finish(j, ok: ok, note: OfflineDownloader.failureNote(id) ?? OfflineDownloader.connectionText)
+            }
+        }
+    }
+
+    // Every run ends here, whatever happened, and the next queued download starts.
+    private static func finish(_ j: Job, ok: Bool, note: String = "") {
+        let id = j.video.id
+        if runningId == id { runningId = nil }
+        let stop = j.stopping
+        j.stopping = .none
+        switch stop {
+        case .drop:
+            break   // cancelDownload already took the job out; remove() deletes the files
+        case .pause:
+            j.state = .paused
+            DebugLog.log("Downloads", "paused id=\(id) at \(Int(j.progress * 100))%")
+        case .requeue:
+            j.state = .queued
+            DebugLog.log("Downloads", "id=\(id) back in line at \(Int(j.progress * 100))% (background time ended)")
+        case .none:
+            if ok {
+                store(j.video, complete: true)   // keeps the quality and audio flags
+                jobs.removeAll { $0 === j }
+                DebugLog.log("Downloads", "complete id=\(id) \(j.quality)")
+            } else {
+                j.state = .failed
+                j.note = note.isEmpty ? OfflineDownloader.connectionText : note
+                j.handover = nil   // a retry asks for fresh links
+                DebugLog.log("Downloads", "failed id=\(id) at \(Int(j.progress * 100))%: \(j.note)")
+            }
+            // "Save to Photos When Done" waits on exactly this. Not for a pause or a requeue:
+            // the download is not over. Audio is never a Photos candidate.
+            if j.kind != .audio { PhotoExporter.shared.downloadFinished(j.video, success: ok) }
+        }
+        saveJobs()
+        pump()
+    }
+
+    // MARK: Background time
+
+    // While anything runs, the app asks iOS for background time (about 10 minutes on iOS 5/6,
+    // 3 on iOS 7+), like a Save to Photos does. When it runs out the running download goes back
+    // in line and the queue waits for the app to come back to the front.
+    private static func beginBackgroundTask() {
+        guard backgroundTask == .invalid else { return }
+        backgroundTask = UIApplication.shared.beginBackgroundTask(expirationHandler: {
+            DebugLog.log("Downloads", "background time is up — the queue waits for the app")
+            heldUntilActive = true
+            if let id = runningId, let j = job(id) {
+                j.stopping = .requeue
+                stopTransfer(id)
+            }
+            endBackgroundTask()
+        })
+    }
+
+    private static func endBackgroundTask() {
+        guard backgroundTask != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(backgroundTask)
+        backgroundTask = .invalid
+    }
+
+    // MARK: Persistence
+
+    // Strings and NSNumbers only: `as? Int` / `as? Float` on a boxed number returns nil on the
+    // 5.1.5 runtime shipped for iOS 6.
+    private static func loadJobs() -> [Job] {
+        let raw = (UserDefaults.standard.array(forKey: jobsKey) as? [[String: Any]]) ?? []
+        return raw.compactMap { d in
+            guard let vd = d["video"] as? [String: Any], let video = Video.from(dict: vd),
+                  let quality = d["quality"] as? String,
+                  let kind = (d["kind"] as? String).flatMap({ JobKind(rawValue: $0) }) else { return nil }
+            var state = (d["state"] as? String).flatMap({ JobState(rawValue: $0) }) ?? .queued
+            if state == .running { state = .queued }   // the app ended mid-download: back in line
+            let j = Job(video: video, quality: quality, kind: kind,
+                        captionKeys: (d["captions"] as? [String]) ?? [], state: state)
+            j.note = (d["note"] as? String) ?? ""
+            j.progress = (d["progress"] as? NSNumber)?.floatValue ?? 0
+            return j
+        }
+    }
+
+    private static func saveJobs() {
+        let raw: [[String: Any]] = jobs.map { j in
+            ["video": j.video.toDict(), "quality": j.quality, "kind": j.kind.rawValue,
+             "captions": j.captionKeys, "state": j.state.rawValue, "note": j.note,
+             "progress": NSNumber(value: j.progress)]
+        }
+        UserDefaults.standard.set(raw, forKey: jobsKey)
+        // Written through now, not whenever UserDefaults gets round to it: iOS 5/6 have no
+        // cfprefsd, so a job queued seconds before the app is killed was otherwise never on disk
+        // and could not come back at the next launch. It only runs on a state change.
+        UserDefaults.standard.synchronize()
     }
 
     // MARK: - Resume playback position (seconds)
@@ -320,9 +611,9 @@ class DownloadManager {
     // Delete every downloaded file and clear all download-related state, including
     // playback positions and watched flags for streamed-only videos (Settings → Reset All).
     static func clearAll() {
-        // Each entry the way remove() takes it down. A cancelled download stays in inFlight
-        // until its transfer unwinds and reports back, which also keeps a new download of the
-        // same video from starting into the files being deleted here.
+        // Each entry the way remove() takes it down. A cancelled download keeps the queue's
+        // running slot until its transfer unwinds and reports back, which also keeps a new
+        // download of the same video from starting into the files being deleted here.
         for entry in rawList() {
             guard let id = entry["id"] as? String else { continue }
             cancelDownload(id)
@@ -330,6 +621,8 @@ class DownloadManager {
             FileExporter.shared.downloadRemoved(id)
             removeFiles(id)
         }
+        jobs.removeAll()
+        UserDefaults.standard.removeObject(forKey: jobsKey)
         UserDefaults.standard.removeObject(forKey: defaultsKey)
         UserDefaults.standard.removeObject(forKey: positionsKey)
         UserDefaults.standard.removeObject(forKey: watchedKey)
@@ -339,10 +632,10 @@ class DownloadManager {
         UserDefaults.standard.synchronize()
     }
 
-    // All videos whose files still exist on disk (complete OR partial).
+    // All videos whose files still exist on disk (complete OR partial), and queued ones.
     static func all() -> [Video] {
         return rawList().compactMap { Video.from(dict: $0) }
-            .filter { fileExists($0.id) }
+            .filter { fileExists($0.id) || job($0.id) != nil }
     }
 
     // What DownloadsVC shows for each row, from one read of each store. The per-video helpers
@@ -366,7 +659,8 @@ class DownloadManager {
             if let n = entry["complete"] as? NSNumber, !n.boolValue { incomplete.insert(id) }
             quality[id] = (entry["dl_quality"] as? String) ?? ""
         }
-        let videos = list.compactMap { Video.from(dict: $0) }.filter { fileExists($0.id) }
+        // A queued download is listed before it has written anything.
+        let videos = list.compactMap { Video.from(dict: $0) }.filter { fileExists($0.id) || job($0.id) != nil }
         let play = playState(for: videos.map { $0.id })
         return Snapshot(videos: videos, incomplete: incomplete, quality: quality,
                         watched: play.watched, positions: play.positions)
@@ -393,7 +687,7 @@ class DownloadManager {
     static func fileSizeText(for videoId: String) -> String {
         if let b = cachedSize(for: videoId) { return sizeText(bytes: b) }
         let b = diskBytes(for: videoId)
-        if inFlight[videoId] == nil { remember(b, for: videoId) }
+        if !isDownloading(videoId) { remember(b, for: videoId) }
         return sizeText(bytes: b)
     }
 
@@ -424,7 +718,7 @@ class DownloadManager {
     private static let sizeQueue = AppQueue(label: "com.oldpipe.dlsize")
 
     static func cachedSize(for videoId: String) -> Int64? {
-        return inFlight[videoId] == nil ? sizeCache[videoId] : nil
+        return isDownloading(videoId) ? nil : sizeCache[videoId]
     }
 
     private static func remember(_ bytes: Int64, for videoId: String) {
@@ -452,7 +746,7 @@ class DownloadManager {
             for id in videoIds { sizes[id] = diskBytes(for: id) }
             AppQueue.main.async {
                 if epoch == sizeEpoch {
-                    for (id, b) in sizes where inFlight[id] == nil { sizeCache[id] = b }
+                    for (id, b) in sizes where !isDownloading(id) { sizeCache[id] = b }
                     saveSizes()
                 }
                 completion(sizes)
@@ -490,4 +784,73 @@ class DownloadManager {
     private static func rawList() -> [[String: Any]] {
         return (UserDefaults.standard.array(forKey: defaultsKey) as? [[String: Any]]) ?? []
     }
+}
+
+// MARK: - DownloadChoice
+// One thing a video can be saved as: a row of the video page's Download picker, and what a
+// queued download looks for again in a fresh player answer when it is retried or resumed.
+struct DownloadChoice {
+    let label: String           // "720p", "Audio only"
+    let stream: VideoStream
+    let isProgressive: Bool
+    let isAudioOnly: Bool
+    let estimatedBytes: Int64
+
+    // Every video tier, ascending. The progressive stream comes first because it is the
+    // cheapest and the only one that lands as a plain .mp4; the HLS tiers follow in StreamTiers
+    // order. Empty = nothing downloadable (an adaptive-only answer with no audio to mux against).
+    static func videoChoices(_ streams: [VideoStream]) -> [DownloadChoice] {
+        var out: [DownloadChoice] = []
+        if let p = StreamPick.preferred(streams) {
+            out.append(DownloadChoice(label: StreamPick.label(p), stream: p, isProgressive: true,
+                                      isAudioOnly: false, estimatedBytes: p.contentLength))
+        }
+        if let audio = StreamPick.audioForHLS(streams) {
+            for s in StreamPick.hlsOptions(streams) {
+                // A transmuxed TS carries the video + audio payload plus MPEG-TS framing
+                // (188-byte packets, PES headers, PAT/PMT) — about 5% over the DASH pair.
+                let raw = s.contentLength + audio.contentLength
+                let est = raw > 0 ? Int64(Double(raw) * 1.05) : 0
+                out.append(DownloadChoice(label: StreamPick.label(s), stream: s, isProgressive: false,
+                                          isAudioOnly: false, estimatedBytes: est))
+            }
+        }
+        return out
+    }
+
+    // The audio-only choice, when the video publishes a transmuxable audio track.
+    static func audioChoice(_ streams: [VideoStream]) -> DownloadChoice? {
+        guard let audio = StreamPick.audioForHLS(streams) else { return nil }
+        let est = audio.contentLength > 0 ? Int64(Double(audio.contentLength) * 1.05) : 0
+        return DownloadChoice(label: "Audio only", stream: audio, isProgressive: false,
+                              isAudioOnly: true, estimatedBytes: est)
+    }
+
+    // The tier a queued download was asked for, in a fresh answer: its stream, and for an HLS
+    // tier the audio track it muxes against. nil = this answer no longer offers it.
+    static func find(_ label: String, kind: DownloadManager.JobKind,
+                     in streams: [VideoStream]) -> (stream: VideoStream, audio: VideoStream?)? {
+        switch kind {
+        case .audio:
+            guard let a = audioChoice(streams) else { return nil }
+            return (a.stream, nil)
+        case .progressive:
+            guard let c = videoChoices(streams).first(where: { $0.isProgressive && $0.label == label })
+            else { return nil }
+            return (c.stream, nil)
+        case .hls:
+            guard let audio = StreamPick.audioForHLS(streams),
+                  let c = videoChoices(streams).first(where: { !$0.isProgressive && $0.label == label })
+            else { return nil }
+            return (c.stream, audio)
+        }
+    }
+}
+
+// Timer target for the queue's delayed start (a Timer retains its target, so the block lives
+// exactly as long as the timer).
+private final class QueueTimerTarget: NSObject {
+    let block: () -> Void
+    init(_ block: @escaping () -> Void) { self.block = block }
+    @objc func fire() { block() }
 }

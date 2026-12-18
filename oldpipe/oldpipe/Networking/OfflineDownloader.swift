@@ -86,20 +86,29 @@ final class OfflineDownloader {
     // from inside libcurl's progress callback, so every access takes the lock.
     private static var cancelledIds: Set<String> = []
 
-    // Downloads that stopped because googlevideo refused them (see the 403 rule in run()), so
-    // Downloads can say so instead of a bare "Incomplete". Written on the download queue, read
-    // on main — same lock as cancelledIds. Session only: a relaunch shows "Incomplete" again.
-    private static var refusedIds: Set<String> = []
+    // Why the last download under a key failed, in words for the Downloads row and the video
+    // page ("Refused by YouTube", "Connection lost"...), so they can say more than "Incomplete".
+    // DownloadManager reads it when the completion reports failure and keeps it with the job.
+    // Written on the download queue, read on main — same lock as cancelledIds.
+    static let refusedText = "Refused by YouTube"
+    static let connectionText = "Connection lost"
+    static let spaceText = "Not enough space"
+    static let unreadableText = "Couldn't read this video"
+    private static var failureNotes: [String: String] = [:]
 
-    static func wasRefused(_ videoId: String) -> Bool {
-        objc_sync_enter(self); let r = refusedIds.contains(videoId); objc_sync_exit(self)
-        return r
+    static func failureNote(_ key: String) -> String? {
+        objc_sync_enter(self); let n = failureNotes[key]; objc_sync_exit(self)
+        return n
     }
 
-    private static func setRefused(_ videoId: String, _ refused: Bool) {
-        objc_sync_enter(self)
-        if refused { refusedIds.insert(videoId) } else { refusedIds.remove(videoId) }
-        objc_sync_exit(self)
+    private static func setFailure(_ key: String, _ note: String?) {
+        objc_sync_enter(self); failureNotes[key] = note; objc_sync_exit(self)
+    }
+
+    // A segment that could not be fetched: a transfer that never got an HTTP answer is the
+    // network's fault; one that did was refused by googlevideo.
+    private static func unfetchableText(_ t: CurlTiming) -> String {
+        return t.curlCode != 0 || t.httpCode == 0 ? connectionText : refusedText
     }
 
     // MARK: - Public API
@@ -119,7 +128,7 @@ final class OfflineDownloader {
         let key = cancelKey ?? video.id
         let dir = dir ?? DownloadManager.bundleDir(for: video.id)
         clearCancel(key)
-        setRefused(key, false)
+        setFailure(key, nil)
         queue.async {
             saveCaptions(captions, for: video.id)
             let ok = run(video: video, vStream: videoStream, aStream: audioStream,
@@ -149,7 +158,7 @@ final class OfflineDownloader {
         let key = cancelKey ?? video.id
         let dir = dir ?? DownloadManager.bundleDir(for: video.id)
         clearCancel(key)
-        setRefused(key, false)
+        setFailure(key, nil)
         queue.async {
             saveCaptions(captions, for: video.id)
             let ok = runAudio(video: video, aStream: audioStream,
@@ -210,6 +219,7 @@ final class OfflineDownloader {
                             progress: @escaping (Float) -> Void) -> Bool {
         guard ensureDir(dir) else {
             DebugLog.log("Offline", "id=\(video.id) FAILED — cannot create \(dir)")
+            setFailure(key, spaceText)
             return false
         }
 
@@ -227,12 +237,14 @@ final class OfflineDownloader {
         }
         guard let info = parsed else {
             DebugLog.log("Offline", "id=\(video.id) FAILED — could not parse stream heads")
+            setFailure(key, connectionText)
             return false
         }
 
         let total = info.segmentCount
         guard total > 0 else {
             DebugLog.log("Offline", "id=\(video.id) FAILED — sidx has no segments")
+            setFailure(key, unreadableText)
             return false
         }
 
@@ -241,6 +253,7 @@ final class OfflineDownloader {
         let m3u8 = HLSTransmuxer.playlist(info)
         guard write(Data(m3u8.utf8), to: (dir as NSString).appendingPathComponent("index.m3u8")) else {
             DebugLog.log("Offline", "id=\(video.id) FAILED — cannot write playlist")
+            setFailure(key, spaceText)
             return false
         }
 
@@ -277,6 +290,7 @@ final class OfflineDownloader {
             guard let vr = HLSTransmuxer.videoRange(info, seg: seg),
                   let ar = HLSTransmuxer.audioRange(info, seg: seg) else {
                 DebugLog.log("Offline", "id=\(video.id) FAILED — no byte range for seg \(seg)")
+                setFailure(key, unreadableText)
                 return false
             }
 
@@ -322,12 +336,13 @@ final class OfflineDownloader {
                 if failed.httpCode == 403 && refreshedAtSeg == seg {
                     DebugLog.log("Offline", "id=\(video.id) FAILED — seg \(seg) still refused "
                         + "with fresh urls (\(why)): YouTube is limiting this video, retry later")
-                    setRefused(key, true)
+                    setFailure(key, refusedText)
                     return false
                 }
                 guard refreshesLeft > 0,
                       let r = refresh(video.id, vItag: vStream.itag, aItag: aStream.itag) else {
                     DebugLog.log("Offline", "id=\(video.id) FAILED — seg \(seg) unfetchable (\(why))")
+                    setFailure(key, unfetchableText(failed))
                     return false
                 }
                 refreshesLeft -= 1
@@ -342,6 +357,7 @@ final class OfflineDownloader {
             guard Int64(a.count) == ar.end - ar.start + 1 else {
                 DebugLog.log("Offline", "id=\(video.id) FAILED — seg \(seg) audio is \(a.count) "
                     + "bytes, range wants \(ar.end - ar.start + 1)")
+                setFailure(key, unreadableText)
                 return false
             }
             held = HeldAudio(start: ar.start, data: a)
@@ -369,6 +385,7 @@ final class OfflineDownloader {
             let mux0 = Date()
             guard let ts = HLSTransmuxer.muxSegment(info, seg: seg, videoBlob: v, audioBlob: a) else {
                 DebugLog.log("Offline", "id=\(video.id) FAILED — mux failed on seg \(seg)")
+                setFailure(key, unreadableText)
                 return false
             }
             let muxMs = Int(Date().timeIntervalSince(mux0) * 1000)
@@ -376,6 +393,7 @@ final class OfflineDownloader {
             let write0 = Date()
             guard write(ts, to: segPath) else {
                 DebugLog.log("Offline", "id=\(video.id) FAILED — cannot write seg \(seg) (disk full?)")
+                setFailure(key, spaceText)
                 return false
             }
             let writeMs = Int(Date().timeIntervalSince(write0) * 1000)
@@ -407,6 +425,7 @@ final class OfflineDownloader {
                                  progress: @escaping (Float) -> Void) -> Bool {
         guard ensureDir(dir) else {
             DebugLog.log("Offline", "id=\(video.id) FAILED — cannot create \(dir)")
+            setFailure(key, spaceText)
             return false
         }
 
@@ -418,18 +437,21 @@ final class OfflineDownloader {
         }
         guard let info = parsed else {
             DebugLog.log("Offline", "id=\(video.id) FAILED — could not parse audio head")
+            setFailure(key, connectionText)
             return false
         }
 
         let total = info.segmentCount
         guard total > 0 else {
             DebugLog.log("Offline", "id=\(video.id) FAILED — audio sidx has no segments")
+            setFailure(key, unreadableText)
             return false
         }
 
         let m3u8 = HLSTransmuxer.playlist(info)
         guard write(Data(m3u8.utf8), to: (dir as NSString).appendingPathComponent("index.m3u8")) else {
             DebugLog.log("Offline", "id=\(video.id) FAILED — cannot write audio playlist")
+            setFailure(key, spaceText)
             return false
         }
 
@@ -458,6 +480,7 @@ final class OfflineDownloader {
 
             guard let ar = HLSTransmuxer.audioRange(info, seg: seg) else {
                 DebugLog.log("Offline", "id=\(video.id) FAILED — no audio range for seg \(seg)")
+                setFailure(key, unreadableText)
                 return false
             }
 
@@ -484,11 +507,12 @@ final class OfflineDownloader {
                 if aTime.httpCode == 403 && refreshedAtSeg == seg {
                     DebugLog.log("Offline", "id=\(video.id) FAILED — audio seg \(seg) still refused "
                         + "with a fresh url (\(aTime.status)): YouTube is limiting this video, retry later")
-                    setRefused(key, true)
+                    setFailure(key, refusedText)
                     return false
                 }
                 guard refreshesLeft > 0, let a = refreshAudio(video.id, aItag: aStream.itag) else {
                     DebugLog.log("Offline", "id=\(video.id) FAILED — audio seg \(seg) unfetchable (\(aTime.status))")
+                    setFailure(key, unfetchableText(aTime))
                     return false
                 }
                 refreshesLeft -= 1
@@ -514,6 +538,7 @@ final class OfflineDownloader {
             let mux0 = Date()
             guard let ts = HLSTransmuxer.muxAudioSegment(info, seg: seg, audioBlob: blob) else {
                 DebugLog.log("Offline", "id=\(video.id) FAILED — audio mux failed on seg \(seg)")
+                setFailure(key, unreadableText)
                 return false
             }
             let muxMs = Int(Date().timeIntervalSince(mux0) * 1000)
@@ -521,6 +546,7 @@ final class OfflineDownloader {
             let write0 = Date()
             guard write(ts, to: segPath) else {
                 DebugLog.log("Offline", "id=\(video.id) FAILED — cannot write audio seg \(seg) (disk full?)")
+                setFailure(key, spaceText)
                 return false
             }
             let writeMs = Int(Date().timeIntervalSince(write0) * 1000)
