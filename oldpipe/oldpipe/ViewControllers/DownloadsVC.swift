@@ -243,7 +243,11 @@ class DownloadsVC: UIViewController, UITableViewDataSource, UITableViewDelegate 
         if isDownloading {
             status = "Downloading \(Int(DownloadManager.progress(for: video.id) * 100))%"
         } else if isPartial {
-            status = "Incomplete" + (sz.isEmpty ? "" : " (\(sz))")
+            // A download YouTube stopped serving (OfflineDownloader's 403 rule) says so: it is
+            // not broken, and retrying later resumes it from the last segment written.
+            let what = OfflineDownloader.wasRefused(video.id) ? "Refused by YouTube, retry later"
+                                                              : "Incomplete"
+            status = what + (sz.isEmpty ? "" : " (\(sz))")
         } else if let t = exportText {
             status = t   // "Saving 34%" while exporting, "Saved to Photos ✓" after
         } else {

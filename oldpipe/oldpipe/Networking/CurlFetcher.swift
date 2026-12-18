@@ -61,6 +61,13 @@ final class CurlTiming {
     var reusedConnection: Bool { return connect == 0 && appconnect == 0 }
     var ms: Int { return Int(total * 1000) }
     var tlsMs: Int { return Int(appconnect * 1000) }
+    // How the transfer ended, so a failure can say WHY. A segment that "failed" used to be
+    // logged with no reason at all, which hid that googlevideo was answering 403.
+    var httpCode = 0
+    var curlCode: Int32 = 0
+    var status: String {
+        return curlCode != 0 ? "curl error \(curlCode) (HTTP \(httpCode))" : "HTTP \(httpCode)"
+    }
 }
 
 final class CurlRangeCtx {
@@ -220,6 +227,8 @@ class CurlFetcher {
         // interesting ones, and the handle is cleaned up on the way out.
         if let t = timing {
             curl_bridge_timing(h, &t.namelookup, &t.connect, &t.appconnect, &t.total)
+            t.httpCode = Int(code)
+            t.curlCode = Int32(rc)
         }
         let want = end - start + 1
         guard rc == 0, code == 206, !ctx.aborted, Int64(ctx.data.count) == want else { return nil }

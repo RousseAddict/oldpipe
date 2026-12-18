@@ -22,7 +22,8 @@ import Foundation
 //   * Resume is free — a segment already on disk is skipped, so a failed or cancelled download
 //     picks up where it stopped instead of restarting a 90MB transfer.
 //   * Memory stays flat — at most two ~1.4MB segments are in RAM at a time (the one being
-//     muxed and the one being read ahead of it), which an iPhone 4S can take.
+//     muxed and the one being read ahead of it), plus the previous segment's audio (a few
+//     hundred KB, see audioPlan), which an iPhone 4S can take.
 //   * Progress is exact — segments done / segments total, not a byte estimate.
 
 // Running totals for one download, logged per segment and summarised at the end. The
@@ -85,6 +86,22 @@ final class OfflineDownloader {
     // from inside libcurl's progress callback, so every access takes the lock.
     private static var cancelledIds: Set<String> = []
 
+    // Downloads that stopped because googlevideo refused them (see the 403 rule in run()), so
+    // Downloads can say so instead of a bare "Incomplete". Written on the download queue, read
+    // on main — same lock as cancelledIds. Session only: a relaunch shows "Incomplete" again.
+    private static var refusedIds: Set<String> = []
+
+    static func wasRefused(_ videoId: String) -> Bool {
+        objc_sync_enter(self); let r = refusedIds.contains(videoId); objc_sync_exit(self)
+        return r
+    }
+
+    private static func setRefused(_ videoId: String, _ refused: Bool) {
+        objc_sync_enter(self)
+        if refused { refusedIds.insert(videoId) } else { refusedIds.remove(videoId) }
+        objc_sync_exit(self)
+    }
+
     // MARK: - Public API
 
     // Walk every segment of `videoStream` + `audioStream` into downloads/<id>/.
@@ -102,6 +119,7 @@ final class OfflineDownloader {
         let key = cancelKey ?? video.id
         let dir = dir ?? DownloadManager.bundleDir(for: video.id)
         clearCancel(key)
+        setRefused(key, false)
         queue.async {
             saveCaptions(captions, for: video.id)
             let ok = run(video: video, vStream: videoStream, aStream: audioStream,
@@ -131,6 +149,7 @@ final class OfflineDownloader {
         let key = cancelKey ?? video.id
         let dir = dir ?? DownloadManager.bundleDir(for: video.id)
         clearCancel(key)
+        setRefused(key, false)
         queue.async {
             saveCaptions(captions, for: video.id)
             let ok = runAudio(video: video, aStream: audioStream,
@@ -229,6 +248,11 @@ final class OfflineDownloader {
 
         let stats = DownloadStats()
         var refreshesLeft = maxRefreshes
+        // The segment the urls were last refreshed for — see the 403 rule below.
+        var refreshedAtSeg = -1
+        // The previous segment's audio, so the fragment it shares with the next one is not
+        // downloaded twice (see audioPlan).
+        var held: HeldAudio?
         var seg = 0
         var done = 0
         // The segment being fetched ahead while this loop muxes the previous one, if any.
@@ -269,7 +293,9 @@ final class OfflineDownloader {
             } else {
                 pending?.abandonAndDrain()
                 slot = PrefetchSlot(seg: seg)
-                slot.fill(vURL: vURL, vr: vr, aURL: aURL, ar: ar, abort: abort)
+                let plan = audioPlan(ar, held: held)
+                slot.fill(vURL: vURL, vr: vr, aURL: aURL, ar: plan.fetch, aPrefix: plan.prefix,
+                          abort: abort)
             }
             pending = nil
             let got = slot.waitResult()
@@ -281,18 +307,44 @@ final class OfflineDownloader {
 
             guard let v = got.v, let a = got.a else {
                 if isCancelled(key) { return false }
-                // googlevideo urls carry an `expire` (~6h) and can also start refusing ranges
-                // mid-download. Re-resolve and retry THIS segment rather than failing the lot.
+                // Which half failed, and how. The audio half is not even tried once the video
+                // half has failed, so a nil video means the video request is the one to blame.
+                let failed = got.v == nil ? vTime : aTime
+                let why = "\(got.v == nil ? "video" : "audio") \(failed.status)"
+                // googlevideo urls carry an `expire` (~6h), and a stale url answers 403: fresh
+                // urls fix that. But googlevideo also has a server-side clamp: after some
+                // downloads it refuses everything past ~60 s of media with 403, and keeps doing
+                // so for every url of the video — fresh ones, other itags, a new visitorData —
+                // for many minutes (measured 2026-12-17: 15+ min). Refreshing again cannot get
+                // past that; it used to burn all three refreshes in a second and a half. So a
+                // 403 that survives one refresh of THIS segment ends the download. Everything
+                // written so far stays on disk, and a retry later resumes from here.
+                if failed.httpCode == 403 && refreshedAtSeg == seg {
+                    DebugLog.log("Offline", "id=\(video.id) FAILED — seg \(seg) still refused "
+                        + "with fresh urls (\(why)): YouTube is limiting this video, retry later")
+                    setRefused(key, true)
+                    return false
+                }
                 guard refreshesLeft > 0,
                       let r = refresh(video.id, vItag: vStream.itag, aItag: aStream.itag) else {
-                    DebugLog.log("Offline", "id=\(video.id) FAILED — seg \(seg) unfetchable")
+                    DebugLog.log("Offline", "id=\(video.id) FAILED — seg \(seg) unfetchable (\(why))")
                     return false
                 }
                 refreshesLeft -= 1
+                refreshedAtSeg = seg
                 vURL = r.v.url; aURL = r.a.url
-                DebugLog.log("Offline", "id=\(video.id) refreshed urls at seg \(seg) (\(refreshesLeft) left)")
+                DebugLog.log("Offline", "id=\(video.id) seg \(seg) failed (\(why)), "
+                    + "refreshed urls (\(refreshesLeft) left)")
                 continue    // same seg, new urls
             }
+            // By construction (exact-length ranged GETs, an exact slice of the held bytes), but
+            // a wrong blob would be muxed into a corrupt segment, so it is checked.
+            guard Int64(a.count) == ar.end - ar.start + 1 else {
+                DebugLog.log("Offline", "id=\(video.id) FAILED — seg \(seg) audio is \(a.count) "
+                    + "bytes, range wants \(ar.end - ar.start + 1)")
+                return false
+            }
+            held = HeldAudio(start: ar.start, data: a)
 
             // Start the NEXT segment downloading before muxing this one, so the network runs
             // during the mux+write below instead of waiting for it to finish.
@@ -303,11 +355,14 @@ final class OfflineDownloader {
                 let next = PrefetchSlot(seg: seg + 1)
                 // Copy the urls into lets. They are `var`s that the refresh path rewrites, and
                 // a closure captures the VARIABLE, not its current value — so without this the
-                // prefetch could silently change urls mid-flight.
+                // prefetch could silently change urls mid-flight. The audio plan is worked out
+                // here for the same reason: `held` is a var too.
                 let nvURL = vURL, naURL = aURL
+                let plan = audioPlan(nar, held: held)
                 pending = next
                 prefetchQueue.async {
-                    next.fill(vURL: nvURL, vr: nvr, aURL: naURL, ar: nar, abort: abort)
+                    next.fill(vURL: nvURL, vr: nvr, aURL: naURL, ar: plan.fetch,
+                              aPrefix: plan.prefix, abort: abort)
                 }
             }
 
@@ -326,13 +381,16 @@ final class OfflineDownloader {
             let writeMs = Int(Date().timeIntervalSince(write0) * 1000)
 
             stats.note(vTime, bytes: v.count)
-            stats.note(aTime, bytes: a.count)
+            // Only what was actually downloaded: a segment whose audio was all held from the
+            // previous one made no audio request.
+            if slot.aFetched { stats.note(aTime, bytes: slot.aFetchedBytes) }
             stats.muxMs += muxMs
             stats.writeMs += writeMs
+            let aText = !slot.aFetched ? "a held"
+                : "a \(aTime.ms)ms\(aTime.reusedConnection ? "" : " FRESH tls \(aTime.tlsMs)ms")"
             DebugLog.log("Offline", "seg \(seg)/\(total) stall=\(stallMs)ms "
                 + "(v \(vTime.ms)ms\(vTime.reusedConnection ? "" : " FRESH tls \(vTime.tlsMs)ms"), "
-                + "a \(aTime.ms)ms\(aTime.reusedConnection ? "" : " FRESH tls \(aTime.tlsMs)ms")) "
-                + "mux=\(muxMs)ms write=\(writeMs)ms")
+                + "\(aText)) mux=\(muxMs)ms write=\(writeMs)ms")
 
             seg += 1; done += 1
             report(done, total, progress)
@@ -379,6 +437,7 @@ final class OfflineDownloader {
 
         let stats = DownloadStats()
         var refreshesLeft = maxRefreshes
+        var refreshedAtSeg = -1     // as in run()
         var seg = 0
         var done = 0
         // Read-ahead, exactly as in run() — see PrefetchSlot.
@@ -420,13 +479,23 @@ final class OfflineDownloader {
 
             guard let blob = fetched else {
                 if isCancelled(key) { return false }
+                // Same 403 rule as run(): a refusal that survives one refresh is the server-side
+                // clamp, which no further refresh can get past.
+                if aTime.httpCode == 403 && refreshedAtSeg == seg {
+                    DebugLog.log("Offline", "id=\(video.id) FAILED — audio seg \(seg) still refused "
+                        + "with a fresh url (\(aTime.status)): YouTube is limiting this video, retry later")
+                    setRefused(key, true)
+                    return false
+                }
                 guard refreshesLeft > 0, let a = refreshAudio(video.id, aItag: aStream.itag) else {
-                    DebugLog.log("Offline", "id=\(video.id) FAILED — audio seg \(seg) unfetchable")
+                    DebugLog.log("Offline", "id=\(video.id) FAILED — audio seg \(seg) unfetchable (\(aTime.status))")
                     return false
                 }
                 refreshesLeft -= 1
+                refreshedAtSeg = seg
                 aURL = a.url
-                DebugLog.log("Offline", "id=\(video.id) refreshed audio url at seg \(seg) (\(refreshesLeft) left)")
+                DebugLog.log("Offline", "id=\(video.id) audio seg \(seg) failed (\(aTime.status)), "
+                    + "refreshed url (\(refreshesLeft) left)")
                 continue
             }
 
@@ -472,6 +541,36 @@ final class OfflineDownloader {
     }
 
     // MARK: - Helpers
+
+    // Video segments and audio fragments do not line up (~5 s video fragments against ~10 s
+    // audio ones), so each segment's audio range overlaps the previous segment's by a whole
+    // fragment, sometimes two. Fetching every range in full downloaded the audio ~2.7 times
+    // over (4.5 MB instead of 1.7 MB per 100 s of 128 kbit/s audio), as a stream of
+    // overlapping ranges re-reading bytes googlevideo had just served. During one stretch on
+    // 2026-12-17, walks of one video made that way ran into googlevideo's ~60 s refusal (see
+    // run()) 7 times in 12, and walks reading each fragment once 0 times in 10 — but a couple
+    // of hours later neither pattern tripped it on any video, so that link is suggestive, not
+    // proven. The saving is real either way. So the part of a segment's range the previous
+    // segment already holds is taken from those bytes, and only the rest is fetched. The
+    // ranges are fragment-aligned and only ever move forward, so the held part is always a
+    // prefix of the new range.
+    //
+    // Returns that prefix (empty when nothing is held) and the range still to fetch (nil when
+    // the held bytes cover the whole range).
+    private static func audioPlan(_ ar: (start: Int64, end: Int64), held: HeldAudio?)
+        -> (prefix: Data, fetch: (start: Int64, end: Int64)?) {
+        let whole: (start: Int64, end: Int64)? = ar
+        guard let h = held else { return (Data(), whole) }
+        let heldEnd = h.start + Int64(h.data.count)     // exclusive
+        guard ar.start >= h.start, ar.start < heldEnd else { return (Data(), whole) }
+        let upTo = min(ar.end + 1, heldEnd)             // exclusive
+        // subdata, not a slice: a slice keeps its parent's indices, and the fragment parser
+        // reads the blob from index 0.
+        let prefix = h.data.subdata(in: Int(ar.start - h.start)..<Int(upTo - h.start))
+        var rest: (start: Int64, end: Int64)? = nil
+        if upTo <= ar.end { rest = (start: upTo, end: ar.end) }
+        return (prefix, rest)
+    }
 
     private static func audioHead(_ aURL: String, end: Int64, key: String) -> HLSStreamInfo? {
         guard end > 0,
@@ -585,6 +684,11 @@ final class PrefetchSlot {
     let aTiming = CurlTiming()
     // Set by StreamProxy, whose segments are playback traffic for the stats overlay.
     var meter = false
+    // Whether fill() made an audio request, and how many bytes it brought: the offline loop
+    // can hand over the whole audio range from the previous segment (see `aPrefix`), and then
+    // there is no transfer to count. Read only after waitResult(), which orders them.
+    private(set) var aFetched = false
+    private(set) var aFetchedBytes = 0
 
     private let sem = AppSemaphore(value: 0)
     private let lock = NSLock()
@@ -603,8 +707,13 @@ final class PrefetchSlot {
     //
     // `vURL`/`vr` are optional so the audio-only download can use the same slot: it has no
     // video track, and its consumer only ever reads `.a`.
+    //
+    // `aPrefix` is audio the caller already holds — the start of this segment's audio range,
+    // kept from the previous segment — and `ar` is then only the rest of the range, or nil when
+    // the prefix is all of it. The result's audio is the prefix followed by what was fetched.
+    // StreamProxy passes neither and fetches the whole range, as before.
     func fill(vURL: String?, vr: (start: Int64, end: Int64)?,
-              aURL: String, ar: (start: Int64, end: Int64),
+              aURL: String, ar: (start: Int64, end: Int64)?, aPrefix: Data = Data(),
               abort: @escaping () -> Bool) {
         // Abandoning is how the loop reclaims a prefetch it can no longer use. libcurl polls
         // this from its progress callback, so an in-flight transfer unwinds within ~1s instead
@@ -619,9 +728,25 @@ final class PrefetchSlot {
         }
         // Same short-circuit as the serial version: no point fetching audio for a segment
         // whose video half already failed.
-        let a = vOK ? CurlFetcher.rangeFetch(url: aURL, start: ar.start, end: ar.end,
-                                             timing: aTiming, meter: meter, shouldAbort: stop)
-                    : nil
+        var a: Data?
+        if !vOK {
+            a = nil
+        } else if let ar = ar {
+            aFetched = true
+            if let got = CurlFetcher.rangeFetch(url: aURL, start: ar.start, end: ar.end,
+                                                timing: aTiming, meter: meter, shouldAbort: stop) {
+                aFetchedBytes = got.count
+                if aPrefix.isEmpty {
+                    a = got
+                } else {
+                    var joined = aPrefix
+                    joined.append(got)
+                    a = joined
+                }
+            }
+        } else {
+            a = aPrefix
+        }
         lock.lock(); vData = v; aData = a; lock.unlock()
         sem.signal()
     }
@@ -655,6 +780,13 @@ final class PrefetchSlot {
     func abandon() {
         lock.lock(); abandoned = true; lock.unlock()
     }
+}
+
+// One segment's audio bytes, kept for the next segment: `data` is the file's bytes from
+// offset `start` on. See OfflineDownloader.audioPlan.
+private struct HeldAudio {
+    let start: Int64
+    let data: Data
 }
 
 // Lock-guarded hand-off for refresh()'s cross-thread result.
