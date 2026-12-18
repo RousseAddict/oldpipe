@@ -4,8 +4,8 @@ import UIKit
 // "Add to Queue": any video can be lined up behind the one playing, for this session only.
 // Two ways in:
 //   - a long press on a video row in any list (HoldToQueue below): Home, Search, a channel's
-//     Videos and Shorts, History, a playlist, a YouTube playlist, Downloads, and the video
-//     page's Related rows;
+//     Videos and Shorts, History, a playlist, a YouTube playlist, and the video page's Related
+//     rows — and in Downloads, as one row of that list's own menu (Pause, Retry, Delete...);
 //   - the Queue row of the video page's Playlist menu, for a video opened just to look at.
 // Both only while something plays (or is cast) and the video is not that one. A video
 // already waiting offers "Remove from Queue" instead.
@@ -24,13 +24,12 @@ final class QueueMenu: NSObject, UIActionSheetDelegate {
     // and it is not that video. `onChange` runs once the queue changed (the video page redraws
     // its Up next row with it).
     static func offer(_ video: Video, from page: UIViewController, onChange: (() -> Void)? = nil) {
-        let sp = VideoPlayer.shared
-        guard let anchor = sp.queueAnchor, anchor.id != video.id else { return }
+        guard let title = rowTitle(for: video) else { return }
         // Built a button at a time: the variadic init crashes on the 5.1.5 runtime.
         let sheet = UIActionSheet()
         sheet.delegate = shared
         sheet.title = video.title
-        if sp.isQueued(video.id) {
+        if title == removeTitle {
             sheet.destructiveButtonIndex = sheet.addButton(withTitle: removeTitle)
         } else {
             sheet.addButton(withTitle: addTitle)
@@ -39,6 +38,19 @@ final class QueueMenu: NSObject, UIActionSheetDelegate {
         shared.pending = video
         shared.onChange = onChange
         AppMenu.show(sheet, from: page)
+    }
+
+    // The queue row a menu about `video` should carry: "Add to Queue", "Remove from Queue", or
+    // nil while nothing plays or it is the video playing. For menus that hold other rows too
+    // (the Downloads row menu), which then pass the picked title to apply().
+    static func rowTitle(for video: Video) -> String? {
+        let sp = VideoPlayer.shared
+        guard let anchor = sp.queueAnchor, anchor.id != video.id else { return nil }
+        return sp.isQueued(video.id) ? removeTitle : addTitle
+    }
+
+    static func apply(_ title: String, to video: Video) {
+        if title == addTitle { add(video) } else if title == removeTitle { remove(video) }
     }
 
     func actionSheet(_ actionSheet: UIActionSheet, clickedButtonAt buttonIndex: Int) {
@@ -91,6 +103,9 @@ final class HoldToQueue: NSObject {
     private weak var view: UIView?
     private let video: (IndexPath?) -> Video?
     private let onChange: (() -> Void)?
+    // A list whose rows have a menu of their own (Downloads): the press opens that instead of
+    // QueueMenu, and the menu carries the queue row itself (QueueMenu.rowTitle).
+    private var onHold: ((IndexPath) -> Void)?
 
     private init(page: UIViewController, view: UIView, video: @escaping (IndexPath?) -> Video?,
                  onChange: (() -> Void)?) {
@@ -106,6 +121,16 @@ final class HoldToQueue: NSObject {
                        video: @escaping (IndexPath) -> Video?) {
         install(HoldToQueue(page: page, view: table, video: { ip in ip.flatMap(video) }, onChange: nil),
                 on: table)
+    }
+
+    // A list with its own row menu: the same press (and the iOS 5 build's hold/<n> hook), but
+    // `onHold` gets the row. A name of its own, not an overload of attach: the other lists pass
+    // their closure trailing, which could not tell the two apart. Same rule as above: it must not hold the page strongly.
+    static func attachMenu(to table: UITableView, in page: UIViewController,
+                           onHold: @escaping (IndexPath) -> Void) {
+        let hold = HoldToQueue(page: page, view: table, video: { _ in nil }, onChange: nil)
+        hold.onHold = onHold
+        install(hold, on: table)
     }
 
     // A plain row view holding one video.
@@ -131,6 +156,10 @@ final class HoldToQueue: NSObject {
     }
 
     private func show(_ ip: IndexPath?) {
+        if let menu = onHold, let ip = ip {
+            menu(ip)
+            return
+        }
         guard let page = page, let v = video(ip) else { return }
         QueueMenu.offer(v, from: page, onChange: onChange)
     }

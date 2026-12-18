@@ -231,6 +231,12 @@ class DownloadManager {
     }
 
     static func isQueued(_ videoId: String) -> Bool { return job(videoId)?.state == .queued }
+    static func jobState(for videoId: String) -> JobState? { return job(videoId)?.state }
+
+    // Queued with nothing queued ahead of it: it starts as soon as the running one ends.
+    static func isNextInLine(_ videoId: String) -> Bool {
+        return jobs.first(where: { $0.state == .queued })?.video.id == videoId
+    }
     static func hasRunningDownload() -> Bool { return runningId != nil }
     static func downloadingIds() -> [String] { return jobs.filter { isDownloading($0.video.id) }.map { $0.video.id } }
     static func progress(for videoId: String) -> Float { return job(videoId)?.progress ?? 0 }
@@ -348,13 +354,42 @@ class DownloadManager {
 
     // Back in line — Resume for a paused download, Retry for a failed one. It keeps its place
     // in the order it was first asked for.
+    //
+    // Also Retry for a partial download left from before the queue existed, which has files and
+    // an entry but no job: one is made from what the entry recorded (the quality, audio or not)
+    // and what is on disk (a .mp4 = the muxed stream, a bundle = an HLS tier). It goes to the
+    // back of the line and asks YouTube for fresh links when its turn comes.
     static func resume(_ videoId: String) {
-        guard let j = job(videoId), j.state == .paused || j.state == .failed else { return }
-        j.state = .queued
-        j.note = ""
+        if let j = job(videoId) {
+            guard j.state == .paused || j.state == .failed else { return }
+            j.state = .queued
+            j.note = ""
+            saveJobs()
+            DebugLog.log("Downloads", "resumed id=\(videoId) \(j.quality)")
+            pump()
+            return
+        }
+        let quality = qualityLabel(for: videoId)
+        guard !isComplete(videoId), fileExists(videoId), !quality.isEmpty,
+              let video = rawList().first(where: { ($0["id"] as? String) == videoId })
+                  .flatMap({ Video.from(dict: $0) }) else { return }
+        let kind: JobKind = isAudioOnly(videoId) ? .audio
+                          : (self.kind(for: videoId) == .progressive ? .progressive : .hls)
+        jobs.append(Job(video: video, quality: quality, kind: kind, captionKeys: [], state: .queued))
         saveJobs()
-        DebugLog.log("Downloads", "resumed id=\(videoId) \(j.quality)")
+        DebugLog.log("Downloads", "retrying partial id=\(videoId) \(quality) \(kind.rawValue) (no job before)")
         pump()
+    }
+
+    // "Download Next": a queued download moves ahead of every other queued one. The running
+    // download is not interrupted.
+    static func moveToNext(_ videoId: String) {
+        guard let j = job(videoId), j.state == .queued,
+              let first = jobs.firstIndex(where: { $0.state == .queued }) else { return }
+        jobs.removeAll { $0 === j }
+        jobs.insert(j, at: first)
+        saveJobs()
+        DebugLog.log("Downloads", "id=\(videoId) moved to next in line")
     }
 
     // Take a download out of the queue altogether (DownloadManager.remove, Reset All). A running

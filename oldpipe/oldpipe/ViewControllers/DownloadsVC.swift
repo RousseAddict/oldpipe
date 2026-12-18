@@ -1,10 +1,27 @@
 import UIKit
 
 // MARK: - DownloadsVC
-// Lists locally downloaded videos. Tap to replay offline; swipe or Edit to delete. A Save to
-// Photos started from the video page shows its progress in the row's status line.
+// Lists downloads, finished and not: one list, newest first, each row's status line saying where
+// it stands ("Downloading 34%", "Queued • 2nd", "Paused • 40%", "Refused by YouTube", "720p •
+// 48.2 MB"). Tap a row to open the video. An unfinished row has one button for what to do about
+// it (Pause, Resume, Retry); a long press on any row opens its menu (also Download Next, Change
+// Quality, Add to Queue, Save to Photos / as File, Delete). Swipe or Edit deletes. A Save to
+// Photos or Save as File shows its progress in the row's status line.
 
-class DownloadsVC: UIViewController, UITableViewDataSource, UITableViewDelegate {
+class DownloadsVC: UIViewController, UITableViewDataSource, UITableViewDelegate, UIActionSheetDelegate {
+
+    // The long-press menu's rows. Titles double as the actions: the handler switches on them.
+    private enum MenuRow {
+        static let pause = "Pause"
+        static let resume = "Resume"
+        static let retry = "Retry"
+        static let next = "Download Next"
+        static let quality = "Change Quality..."
+        static let photos = "Save to Photos"
+        static let file = "Save as File"
+        static let delete = "Delete Download"
+    }
+    private var menuVideo: Video?   // the row the open menu is about
 
     private var videos: [Video] = []
     private var sizeText: [String: String] = [:]   // precomputed per CLAUDE.md (no per-cell file I/O)
@@ -86,7 +103,9 @@ class DownloadsVC: UIViewController, UITableViewDataSource, UITableViewDelegate 
     private func currentRowState() -> RowState {
         var s = RowState()
         for id in DownloadManager.downloadingIds() { s.downloads[id] = DownloadManager.fileExists(id) }
-        for v in videos where PhotoExporter.shared.isBusy(v.id) { s.exports.insert(v.id) }
+        for v in videos where PhotoExporter.shared.isBusy(v.id) || FileExporter.shared.isBusy(v.id) {
+            s.exports.insert(v.id)
+        }
         s.jobs = DownloadManager.jobStates()
         return s
     }
@@ -95,7 +114,8 @@ class DownloadsVC: UIViewController, UITableViewDataSource, UITableViewDelegate 
     private func refreshRunningRows() {
         for path in tableView.indexPathsForVisibleRows ?? [] where path.row < videos.count {
             let video = videos[path.row]
-            guard DownloadManager.isDownloading(video.id) || PhotoExporter.shared.isBusy(video.id),
+            guard DownloadManager.isDownloading(video.id) || PhotoExporter.shared.isBusy(video.id)
+                    || FileExporter.shared.isBusy(video.id),
                   let cell = tableView.cellForRow(at: path) as? DownloadCell else { continue }
             applyStatus(to: cell, for: video)
             cell.setNeedsLayout()   // the stock cell sizes its labels to their text in layout
@@ -111,11 +131,10 @@ class DownloadsVC: UIViewController, UITableViewDataSource, UITableViewDelegate 
         // portrait-locked in the pbxproj so autoresizing never triggers there.
         tableView.autoresizingMask = iPadFlexWidthHeight
         view.addSubview(tableView)
-        // A long press queues the row's video behind the one playing (QueueMenu).
-        HoldToQueue.attach(to: tableView, in: self) { [weak self] ip in
-            guard let list = self?.videos, ip.row < list.count else { return nil }
-            return list[ip.row]
-        }
+        // A long press opens the row's menu (which also carries Add to Queue).
+        HoldToQueue.attachMenu(to: tableView, in: self, onHold: { [weak self] ip in
+            self?.showRowMenu(at: ip)
+        })
         emptyView.frame = CGRect(x: 0, y: 0, width: w, height: tableView.bounds.height)
         tableView.addSubview(emptyView)
     }
@@ -185,6 +204,12 @@ class DownloadsVC: UIViewController, UITableViewDataSource, UITableViewDelegate 
     override func setEditing(_ editing: Bool, animated: Bool) {
         super.setEditing(editing, animated: animated)
         tableView.setEditing(editing, animated: animated)
+        // The rows' Pause / Resume / Retry buttons step aside for the delete controls.
+        for path in tableView.indexPathsForVisibleRows ?? [] where path.row < videos.count {
+            if let cell = tableView.cellForRow(at: path) as? DownloadCell {
+                applyStatus(to: cell, for: videos[path.row])
+            }
+        }
     }
 
     // MARK: - UITableViewDataSource
@@ -209,6 +234,9 @@ class DownloadsVC: UIViewController, UITableViewDataSource, UITableViewDelegate 
         cell.detailTextLabel?.textColor = UIColor(white: 0.55, alpha: 1)
 
         cell.textLabel?.text = video.title
+        if cell.actionButton.allTargets.isEmpty {
+            cell.actionButton.addTarget(self, action: #selector(rowActionTapped(_:)), for: .touchUpInside)
+        }
         applyStatus(to: cell, for: video)
 
         cell.imageView?.image = DownloadsVC.placeholder
@@ -238,17 +266,20 @@ class DownloadsVC: UIViewController, UITableViewDataSource, UITableViewDelegate 
     private func applyStatus(to cell: DownloadCell, for video: Video) {
         let isDownloading = DownloadManager.isDownloading(video.id)
         let isPartial = incomplete.contains(video.id)
-        let isExporting = PhotoExporter.shared.isBusy(video.id)
+        let isExporting = PhotoExporter.shared.isBusy(video.id) || FileExporter.shared.isBusy(video.id)
+        // A Save as File's progress reads like a Save to Photos' ("File • Saving 34%").
         let exportText = PhotoExporter.shared.statusText(video.id)
+            ?? FileExporter.shared.statusText(video.id).map { "File \u{2022} \($0)" }
         let sz = sizeText[video.id] ?? ""
         let status: String
         if let s = DownloadManager.statusText(for: video.id) {
             // A queued, running, paused or failed download: "Downloading 34%", "Queued • 2nd",
-            // "Paused • 40%", "Refused by YouTube". A stopped one also says what it has so far.
-            status = s + (isDownloading || sz.isEmpty ? "" : " (\(sz))")
+            // "Paused • 40%", "Refused by YouTube". No size: the line shares its width with the
+            // row's button, and the reason is what matters until the download is done.
+            status = s
         } else if isPartial {
             // A partial download with no job: one left from before the queue existed.
-            status = "Incomplete" + (sz.isEmpty ? "" : " (\(sz))")
+            status = "Incomplete"
         } else if let t = exportText {
             status = t   // "Saving 34%" while exporting, "Saved to Photos ✓" after
         } else {
@@ -266,6 +297,111 @@ class DownloadsVC: UIViewController, UITableViewDataSource, UITableViewDelegate 
         }
         cell.detailTextLabel?.text = video.channelName
         cell.statusLabel.text = status
+        cell.actionTitle = tableView.isEditing ? nil : actionTitle(for: video.id, partial: isPartial)
+    }
+
+    // The row button's title: what to do about the download as it stands. nil = finished.
+    private func actionTitle(for videoId: String, partial: Bool) -> String? {
+        switch DownloadManager.jobState(for: videoId) {
+        case .running?, .queued?: return MenuRow.pause
+        case .paused?:            return MenuRow.resume
+        case .failed?:            return MenuRow.retry
+        case nil:                 return partial ? MenuRow.retry : nil   // a partial from before the queue
+        }
+    }
+
+    // MARK: - Row button and row menu
+
+    @objc private func rowActionTapped(_ sender: UIButton) {
+        let center = sender.convert(CGPoint(x: sender.bounds.midX, y: sender.bounds.midY), to: tableView)
+        guard let ip = tableView.indexPathForRow(at: center), ip.row < videos.count,
+              let title = sender.title(for: .normal) else { return }
+        perform(title, on: videos[ip.row])
+    }
+
+    private func showRowMenu(at ip: IndexPath) {
+        guard ip.row < videos.count else { return }
+        let video = videos[ip.row]
+        let id = video.id
+        // Built a button at a time: the variadic init crashes on the 5.1.5 runtime.
+        let sheet = UIActionSheet()
+        sheet.delegate = self
+        sheet.title = video.title
+        switch DownloadManager.jobState(for: id) {
+        case .running?:
+            sheet.addButton(withTitle: MenuRow.pause)
+        case .queued?:
+            if !DownloadManager.isNextInLine(id) { sheet.addButton(withTitle: MenuRow.next) }
+            sheet.addButton(withTitle: MenuRow.pause)
+        case .paused?:
+            sheet.addButton(withTitle: MenuRow.resume)
+            sheet.addButton(withTitle: MenuRow.quality)
+        case .failed?:
+            sheet.addButton(withTitle: MenuRow.retry)
+            sheet.addButton(withTitle: MenuRow.quality)
+        case nil:
+            if incomplete.contains(id) {
+                sheet.addButton(withTitle: MenuRow.retry)
+                sheet.addButton(withTitle: MenuRow.quality)
+            } else {
+                // Finished: what the video page's Downloaded button offers, minus a running one.
+                if PhotoExporter.canExport(id) && !PhotoExporter.shared.isBusy(id) {
+                    sheet.addButton(withTitle: MenuRow.photos)
+                }
+                if FileExporter.canExport(id) && !FileExporter.shared.isBusy(id) {
+                    sheet.addButton(withTitle: MenuRow.file)
+                }
+            }
+        }
+        if let q = QueueMenu.rowTitle(for: video) { sheet.addButton(withTitle: q) }
+        sheet.destructiveButtonIndex = sheet.addButton(withTitle: MenuRow.delete)
+        sheet.cancelButtonIndex = sheet.addButton(withTitle: "Cancel")
+        menuVideo = video
+        AppMenu.show(sheet, from: self)
+    }
+
+    func actionSheet(_ actionSheet: UIActionSheet, clickedButtonAt buttonIndex: Int) {
+        guard let video = menuVideo, buttonIndex != actionSheet.cancelButtonIndex,
+              let title = actionSheet.buttonTitle(at: buttonIndex) else { menuVideo = nil; return }
+        menuVideo = nil
+        perform(title, on: video)
+    }
+
+    // One action, from the row button or the menu.
+    private func perform(_ title: String, on video: Video) {
+        let id = video.id
+        switch title {
+        case MenuRow.pause:
+            DownloadManager.pause(id)
+        case MenuRow.resume, MenuRow.retry:
+            DownloadManager.resume(id)
+        case MenuRow.next:
+            DownloadManager.moveToNext(id)
+        case MenuRow.quality:
+            // The video page's Download picker: another quality replaces this download.
+            navigationController?.openVideo(video, downloadPicker: true)
+            return
+        case MenuRow.photos, MenuRow.file:
+            // Either may answer with an alert (no room, a quality Photos refuses), which has to
+            // wait for the menu to finish closing — the video page waits the same 0.35 s.
+            let t = Timer(timeInterval: 0.35, target: DownloadsPollProxy {
+                if title == MenuRow.photos { PhotoExporter.shared.export(video) }
+                else { FileExporter.shared.export(video) }
+            }, selector: #selector(DownloadsPollProxy.fire), userInfo: nil, repeats: false)
+            RunLoop.main.add(t, forMode: .common)
+        case MenuRow.delete:
+            if let row = videos.firstIndex(where: { $0.id == id }) {
+                deleteRow(at: IndexPath(row: row, section: 0))
+            }
+            return
+        case QueueMenu.addTitle, QueueMenu.removeTitle:
+            QueueMenu.apply(title, to: video)
+            return
+        default:
+            return
+        }
+        // A pause or resume changes the row's line and button now, not at the next poll tick.
+        reload()
     }
 
     // Two title lines + channel + status come to ~69pt; 80 leaves ~5pt above and below.
@@ -281,11 +417,19 @@ class DownloadsVC: UIViewController, UITableViewDataSource, UITableViewDelegate 
 
     func tableView(_ tableView: UITableView, commit editingStyle: UITableViewCell.EditingStyle, forRowAt indexPath: IndexPath) {
         guard editingStyle == .delete else { return }
+        deleteRow(at: indexPath)
+    }
+
+    // Swipe, Edit and the row menu's Delete Download all end here. A running download is
+    // stopped first (DownloadManager.remove).
+    private func deleteRow(at indexPath: IndexPath) {
+        guard indexPath.row < videos.count else { return }
         let video = videos[indexPath.row]
         DownloadManager.remove(video.id)
         videos.remove(at: indexPath.row)
         sizeText[video.id] = nil
         tableView.deleteRows(at: [indexPath], with: .automatic)
+        shownState = currentRowState()   // or the next poll tick reloads for the removed job
         updateEmpty()
     }
 
@@ -335,6 +479,21 @@ private class DownloadCell: UITableViewCell {
 
     // "720p • 48.2 MB", "Audio only • 12.3 MB", "Downloading 34%", "Saved to Photos ✓"…
     let statusLabel = UILabel()
+
+    // The one thing to do about an unfinished download — Pause, Resume or Retry — at the row's
+    // right edge, so it does not hide behind the long press. nil (a finished download, or the
+    // table in Edit mode) = no button, and the text takes the whole width again.
+    // A .custom button with a target, the iOS 6 rules: no tintColor, no tap recognizer.
+    let actionButton = UIButton(type: .custom)
+    var actionTitle: String? {
+        didSet {
+            guard actionTitle != oldValue else { return }
+            actionButton.setTitle(actionTitle, for: .normal)
+            actionButton.isHidden = actionTitle == nil
+            setNeedsLayout()
+        }
+    }
+    private static let actionSize = CGSize(width: 52, height: 28)
     private static let thumbMaxH: CGFloat = 72
     // Sizes the title. Not the title label itself: before iOS 7 a label measures as one line
     // unless it is word-wrapping with no line limit (iOS 5: truncating with 2 lines measured
@@ -367,6 +526,13 @@ private class DownloadCell: UITableViewCell {
         statusLabel.font = UIFont.systemFont(ofSize: 12)
         statusLabel.lineBreakMode = .byTruncatingTail
         contentView.addSubview(statusLabel)
+        actionButton.titleLabel?.font = UIFont.boldSystemFont(ofSize: 12)
+        actionButton.setTitleColor(.white, for: .normal)
+        actionButton.setTitleColor(UIColor(white: 0.6, alpha: 1), for: .highlighted)
+        actionButton.backgroundColor = UIColor(white: 0.24, alpha: 1)
+        actionButton.layer.cornerRadius = 5   // no clipsToBounds: nothing inside overflows
+        actionButton.isHidden = true
+        contentView.addSubview(actionButton)
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -413,8 +579,16 @@ private class DownloadCell: UITableViewCell {
             shift = f.width - tw
         }
         let x = title.frame.minX - shift
-        let w = contentView.bounds.width - x - 10
+        let right = contentView.bounds.width - 10
+        let w = right - x
         guard w > 0 else { return }
+        // The action button, when there is one, sits at the bottom right beside the channel and
+        // status lines, which stop short of it; the title keeps the whole width. On a 320pt
+        // iPhone a button down the full height left the text about 100pt, and "Refused by
+        // YouTube" could not be read.
+        let button = DownloadCell.actionSize
+        // The button keeps 8pt from the edge rather than the text's 10, and 4pt from the text.
+        let lowerW = actionButton.isHidden ? w : w + 2 - button.width - 4
         let m = DownloadCell.titleMeasurer
         m.font = titleFont
         m.text = title.text
@@ -427,10 +601,17 @@ private class DownloadCell: UITableViewCell {
         var y = floor((contentView.bounds.height - (titleH + gap + channelH + statusH)) / 2)
         title.frame = CGRect(x: x, y: y, width: w, height: titleH)
         y += titleH + gap
-        channel.frame = CGRect(x: x, y: y, width: w, height: channelH)
+        let lowerTop = y
+        channel.frame = CGRect(x: x, y: y, width: lowerW, height: channelH)
         y += channelH
-        statusLabel.frame = CGRect(x: x, y: y, width: w, height: statusH)
+        statusLabel.frame = CGRect(x: x, y: y, width: lowerW, height: statusH)
         statusLabel.isHidden = !hasStatus
+        if !actionButton.isHidden {
+            // Centred on the two lines it stands beside, kept inside the row.
+            let mid = lowerTop + (channelH + statusH) / 2
+            let by = min(max(floor(mid - button.height / 2), 4), contentView.bounds.height - button.height - 4)
+            actionButton.frame = CGRect(x: right + 2 - button.width, y: by, width: button.width, height: button.height)
+        }
     }
 }
 

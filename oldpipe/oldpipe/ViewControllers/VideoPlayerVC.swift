@@ -20,6 +20,8 @@ class VideoPlayerVC: UIViewController, UIActionSheetDelegate, UIAlertViewDelegat
     private var streamsFailure = ""
     // A > tap made while the player request was in flight; loadStreams starts it on arrival.
     private var playWhenStreamsLoad = false
+    // The Download picker, asked for before the streams were in (Downloads' "Change Quality...").
+    private var opensDownloadPicker = false
     // True while pollUntilReady waits for a play attempt to become ready or fail.
     private var playAttemptPending = false
     private var readyPoll: ReadyPoll?
@@ -352,6 +354,11 @@ class VideoPlayerVC: UIViewController, UIActionSheetDelegate, UIAlertViewDelegat
             if !didRequestStreams { loadStreams(updateStatus: false, reuse: true) }
         } else if !didRequestStreams {
             loadStreams()
+        }
+        // Back onto a page whose streams were already in (Navigator popped to it).
+        if opensDownloadPicker && !streamsLoading && !streams.isEmpty {
+            opensDownloadPicker = false
+            downloadTapped()
         }
 
         // A download started here may still be running in the manager after we navigated
@@ -3440,6 +3447,12 @@ class VideoPlayerVC: UIViewController, UIActionSheetDelegate, UIAlertViewDelegat
             }
             self.restoreCaptionSelection()
             completion?()
+            // "Change Quality..." from Downloads: the picker the page was opened for. An empty
+            // answer still goes through downloadTapped, which says why there is nothing to pick.
+            if self.opensDownloadPicker {
+                self.opensDownloadPicker = false
+                self.downloadTapped()
+            }
             // A > tap held while this request was in flight. startPlay also reports an empty
             // response, so the held tap ends in either playback or YouTube's reason.
             if self.playWhenStreamsLoad {
@@ -4086,6 +4099,16 @@ class VideoPlayerVC: UIViewController, UIActionSheetDelegate, UIAlertViewDelegat
             digits.append(ch)
         }
         return Int(digits) ?? 0
+    }
+
+    // Open the Download picker as soon as this page can: now if its streams are in and it is on
+    // screen, else when they arrive (Navigator.openVideo(downloadPicker:)).
+    func requestDownloadPicker() {
+        if isViewLoaded, view.window != nil, !streamsLoading, !streams.isEmpty {
+            downloadTapped()
+        } else {
+            opensDownloadPicker = true
+        }
     }
 
     @objc private func downloadTapped() {

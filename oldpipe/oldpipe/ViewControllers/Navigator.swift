@@ -12,14 +12,19 @@ import UIKit
 
 extension UINavigationController {
 
-    func openVideo(_ video: Video) {
+    // `downloadPicker`: open the page's Download picker as soon as its streams are in — the
+    // Downloads row menu's "Change Quality...".
+    func openVideo(_ video: Video, downloadPicker: Bool = false) {
         // An older page of the same video further down is left alone: a fresh VideoPlayerVC on
         // the playing video reattaches to live playback (the mini bar's own path).
-        if (pageBelowTop as? VideoPlayerVC)?.video.id == video.id {
+        if let below = pageBelowTop as? VideoPlayerVC, below.video.id == video.id {
+            if downloadPicker { below.requestDownloadPicker() }
             popViewController(animated: true)
             return
         }
-        pushViewController(VideoPlayerVC(video: video), animated: true)
+        let page = VideoPlayerVC(video: video)
+        if downloadPicker { page.requestDownloadPicker() }
+        pushViewController(page, animated: true)
     }
 
     // Plays a playlist in random order. Only the queue is shuffled — the playlist's own order
