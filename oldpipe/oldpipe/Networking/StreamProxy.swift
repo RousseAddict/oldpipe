@@ -226,11 +226,16 @@ final class StreamProxy: NSObject {
     static let shared = StreamProxy()
 
     private var listenFd: Int32 = -1
+    // The port listened on, kept after the listener goes so the next one can take it back
+    // (see start). 0 until the first start.
     private var port: UInt16 = 0
     private var started = false
     // Bumped by every start(), so an accept loop that ends can tell whether the listener it
     // served is still the current one — fd numbers are handed out again as soon as one closes.
     private var listenerGen: UInt64 = 0
+    // When the current listener was opened (systemUptime), so a dying accept loop can tell a
+    // listener reclaimed after a long life from one failing straight away (see acceptLoop).
+    private var listenerOpenedAt: TimeInterval = 0
 
     // Maps the opaque local path token -> (real googlevideo URL, generation). Avoids encoding
     // the URL into the path (addingPercentEncoding / base64 options are iOS 7+). NSLock-guarded
@@ -361,6 +366,13 @@ final class StreamProxy: NSObject {
         return nil
     }
 
+    // The port a listener is up on right now, nil when there is none (never started, or down
+    // until something reopens it).
+    var listeningPort: UInt16? {
+        lock.lock(); defer { lock.unlock() }
+        return started ? port : nil
+    }
+
     // Abort any in-flight proxy transfer — called when the current video ENDS or the player is
     // torn down, so a finished/idle stream can't keep a worker thread (or the feed turnstile)
     // parked in a blocking send()/handshake. Bumping currentGen supersedes every live ProxyConn
@@ -416,13 +428,41 @@ final class StreamProxy: NSObject {
     // unknown path → 404), which a socket left with no accept loop cannot answer even though it
     // still completes the connect. Loopback replies in a few ms; 500 ms per step only bounds a
     // dead one. With no socket to probe from (-1) there is no verdict, and the listener stays.
+    //
+    // A dead or downed listener is reopened HERE, not at the next stream: the item already
+    // loaded — typically a video paused before the app went to the background — holds URLs on
+    // the old port, and only a listener back on that port (see start) brings it back. Waiting
+    // for "next use" left it asking a port nobody listened on, dead until the video was closed
+    // and opened again (2026-12-19, iOS 12: "accept loop ended (errno 9)" on resume, then
+    // nothing). Also called by VideoPlayer before every start.
     func resetIfDead() {
         lock.lock()
         let live = started, p = port
         lock.unlock()
-        guard live, curl_bridge_loopback_answers(p, 500) == 0 else { return }
-        DebugLog.log("StreamProxy", "listener on port \(p) does not answer — rebinding on next use")
-        reset()
+        if live {
+            guard curl_bridge_loopback_answers(p, 500) == 0 else { return }
+            DebugLog.log("StreamProxy", "listener on port \(p) does not answer — reopening it")
+            reset()
+            reopen("did not answer")
+        } else if p != 0 {
+            // It went down since (an accept loop that died straight after opening is left down,
+            // see acceptLoop) and nothing has needed it again yet.
+            reopen("was down")
+        }
+    }
+
+    // Open the listener again after it went down, on the same port when it can (see start).
+    private func reopen(_ why: String) {
+        lock.lock(); let before = port, already = started; lock.unlock()
+        // The dying accept loop and an app-active check can race to it; the first one does it.
+        if already { return }
+        guard start() else {
+            DebugLog.log("StreamProxy", "listener reopen FAILED (\(why))")
+            return
+        }
+        lock.lock(); let now = port; lock.unlock()
+        DebugLog.log("StreamProxy", "listener reopened (\(why)) on port \(now)"
+            + (now == before ? ", the same as before" : " — port \(before) could not be taken back"))
     }
 
     // Tear down the listen socket so the NEXT localURL(for:) opens a fresh one. Closing
@@ -454,16 +494,12 @@ final class StreamProxy: NSObject {
         var yes: Int32 = 1
         setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
 
-        var addr = sockaddr_in()
-        addr.sin_family = sa_family_t(AF_INET)
-        addr.sin_addr.s_addr = inet_addr("127.0.0.1")   // loopback only — never exposed off-device
-        addr.sin_port = 0                                 // ephemeral port assigned by the kernel
-
-        let bindOk = withUnsafePointer(to: &addr) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
-            }
-        }
+        // Back on the port the last listener had, when there was one and it is free: a loaded
+        // item's URLs name that port, so taking it back is what keeps them working across a
+        // listener iOS reclaimed (see resetIfDead). Otherwise an ephemeral port from the kernel,
+        // and VideoPlayer reloads such an item on the new one when it next starts.
+        var bindOk = StreamProxy.bindLoopback(fd, port: port)
+        if bindOk != 0 && port != 0 { bindOk = StreamProxy.bindLoopback(fd, port: 0) }
         guard bindOk == 0, listen(fd, 8) == 0 else { close(fd); return false }
 
         // Read back the port the kernel chose.
@@ -480,6 +516,7 @@ final class StreamProxy: NSObject {
         listenFd = fd
         started = true
         listenerGen += 1
+        listenerOpenedAt = ProcessInfo.processInfo.systemUptime
         // Raw Thread (not GCD): the accept loop blocks forever, and per-connection threads
         // block in a synchronous curl_easy_perform for the whole stream — parking those on a
         // GCD concurrent queue would exhaust its width. NSThread each owns a real OS thread.
@@ -488,6 +525,20 @@ final class StreamProxy: NSObject {
         t.stackSize = 512 * 1024
         t.start()
         return true
+    }
+
+    // Bind `fd` to 127.0.0.1:`port` — loopback only, never exposed off-device; port 0 lets the
+    // kernel pick an ephemeral one. 0 on success, as bind(2).
+    private static func bindLoopback(_ fd: Int32, port: UInt16) -> Int32 {
+        var addr = sockaddr_in()
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+        addr.sin_port = port.bigEndian
+        return withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
     }
 
     @objc private func acceptLoop(_ obj: Any) {
@@ -523,15 +574,24 @@ final class StreamProxy: NSObject {
         }
         // Nobody accepts on this socket any more. If it is still the current listener (it was
         // not closed by reset() but failed — e.g. reclaimed while the app was suspended), drop
-        // it so the next stream binds a fresh one at once, rather than handing out a port whose
-        // connections are never answered until resetIfDead next runs.
+        // it and open another straight away, on the same port (see start): the item loaded may
+        // be paused on URLs naming that port, and this runs the moment the app is resumed —
+        // before it becomes active, and even when it never does (a lock-screen play).
+        // A listener that dies within seconds of opening is left down instead, so a socket
+        // that keeps failing cannot spin this into a loop; resetIfDead reopens it on demand.
         lock.lock()
         let current = started && listenerGen == gen
+        let lived = ProcessInfo.processInfo.systemUptime - listenerOpenedAt
         if current { started = false; listenFd = -1 }
         lock.unlock()
         if current {
             close(fd)
-            DebugLog.log("StreamProxy", "accept loop ended (errno \(acceptErr)) — rebinding on next use")
+            if lived >= 2 {
+                DebugLog.log("StreamProxy", "accept loop ended (errno \(acceptErr)) after \(Int(lived))s — reopening")
+                reopen("accept loop ended")
+            } else {
+                DebugLog.log("StreamProxy", "accept loop ended (errno \(acceptErr)) \(Int(lived * 1000))ms after opening — left down until needed")
+            }
         }
     }
 

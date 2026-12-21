@@ -54,6 +54,10 @@ class VideoPlayer {
     private(set) var recovering = false
     private var recoveryTimer: Timer?
 
+    // The URL the current item was loaded from: a StreamProxy route for a stream or a
+    // downloaded HD bundle, a file URL otherwise. nil when nothing is loaded.
+    private var loadedURL: URL?
+
     // Seconds of no progress before the stream is presumed dead. Generous enough to ride out
     // ordinary rebuffering on a slow connection, short enough not to feel like a hang.
     private static let stallTicks = 8
@@ -358,6 +362,7 @@ class VideoPlayer {
             self?.handlePlaybackEnded()
         }
         currentVideo = video
+        loadedURL = url
         self.isLocal = isLocal
         self.artwork = artwork
         pendingResume = resume
@@ -448,6 +453,7 @@ class VideoPlayer {
 
     func play() {
         if isFinished { replay(); return }
+        if reloadIfProxyMoved() { return }
         wantsPlayback = true; player?.rate = effectiveRate; updateNowPlayingInfo()
     }
     func pause() {
@@ -464,6 +470,7 @@ class VideoPlayer {
     func replay() {
         guard isReady, let p = player, let v = currentVideo else { return }
         DebugLog.log("VideoPlayer", "replay id=\(v.id)")
+        if reloadIfProxyMoved(from: 0) { return }
         hasEnded = false
         resetTailWatch()
         stats.restart()
@@ -711,6 +718,7 @@ class VideoPlayer {
         StreamProxy.shared.closeCurrentStream()   // abort the libcurl transfer promptly
         item = nil
         currentVideo = nil
+        loadedURL = nil
         artwork = nil
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
         VideoPlayer.setSessionActive(false)
@@ -737,6 +745,7 @@ class VideoPlayer {
         if item?.status == .failed || player?.status == .failed { needsFreshPlayer = true }
         item = nil
         currentVideo = nil
+        loadedURL = nil
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
     }
 
@@ -952,6 +961,34 @@ class VideoPlayer {
         recoveryAttempts = 0
         stalledTicks = 0
         lastTickSeconds = -1
+    }
+
+    // MARK: - Proxy listener moved
+    // A proxied item — a stream, or a downloaded HD bundle served back through StreamProxy —
+    // holds URLs on the proxy's loopback port. iOS reclaims that listener while the app sits
+    // suspended, which is exactly what a video paused in the background lets happen. StreamProxy
+    // reopens it on the same port, so those URLs work again by themselves; but should the port
+    // be gone, the item is left asking one nobody listens on, and nothing brought it back: the
+    // watchdog leaves local files alone and stands down on every pause, so play did nothing
+    // until the video was closed and opened again. A start therefore makes sure the listener is
+    // up first and, when it came back elsewhere, reloads the item there at the same position.
+    // `from` overrides that position (a replay starts at 0). True when it took the start over:
+    // the reload plays as soon as it is ready.
+    private func reloadIfProxyMoved(from position: Double? = nil) -> Bool {
+        guard let url = loadedURL, url.host == "127.0.0.1", let old = url.port,
+              let video = currentVideo else { return false }
+        StreamProxy.shared.resetIfDead()
+        // Built by hand: URLComponents is iOS 7+. Every proxy route is a bare path.
+        guard let port = StreamProxy.shared.listeningPort, Int(port) != old,
+              let moved = URL(string: "http://127.0.0.1:\(port)\(url.path)") else { return false }
+        let at = position ?? (didApplyResume ? currentSeconds : pendingResume)
+        DebugLog.log("VideoPlayer", "proxy moved from port \(old) to \(port) — reloading id=\(video.id) at \(Int(at))s")
+        // A lock-screen play: nothing sounds until the reload is ready, see holdAwake.
+        let hold = holdAwake("proxy moved")
+        load(video: video, url: moved, isLocal: isLocal, resume: at, artwork: artwork)
+        wantsPlayback = true
+        waitForReadyThenPlay(onFail: { [weak self] in self?.releaseAwake(hold) })
+        return true
     }
 
     // MARK: - Autoplay advance
