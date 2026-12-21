@@ -167,6 +167,10 @@ private final class HLSSession {
     // The segment AVPlayer asked for most recently, -1 before the first. Only that request
     // may start a read-ahead (see startReadAhead). Guarded by StreamProxy.lock.
     var lastAsked = -1
+    // The first segment googlevideo refused with HTTP 403, nil while none has been. Every
+    // segment from there on is answered at once without asking again (see makeSegment).
+    // Guarded by StreamProxy.lock.
+    var refusedFrom: Int?
     init(videoURL: String, audioURL: String, videoIndexEnd: Int64, audioIndexEnd: Int64,
          gen: UInt64, localDir: String? = nil, headKey: String? = nil) {
         self.videoURL = videoURL
@@ -364,6 +368,20 @@ final class StreamProxy: NSObject {
             return ProxySource(kind: .live, liveHeight: s.height, liveFps: s.fps)
         }
         return nil
+    }
+
+    // The first segment googlevideo refused on the HLS stream behind `url`, once the player has
+    // reached it: AVPlayer's latest request is that segment or a later one, so whatever it still
+    // has to play runs out there. nil otherwise — nothing refused, the player busy before the
+    // refused part (scrubbed back into the first minute, say), or `url` is no such stream.
+    // Read by VideoPlayer's watchdog.
+    func refusal(for url: URL) -> Int? {
+        guard url.host == "127.0.0.1" else { return nil }
+        let parts = url.path.split(separator: "/").map(String.init)
+        guard parts.count >= 2, parts[0] == "hls" else { return nil }
+        lock.lock(); defer { lock.unlock() }
+        guard let s = hlsSessions[parts[1]], let from = s.refusedFrom, s.lastAsked >= from else { return nil }
+        return from
     }
 
     // The port a listener is up on right now, nil when there is none (never started, or down
@@ -866,7 +884,20 @@ final class StreamProxy: NSObject {
         let ahead = session.ahead
         session.ahead = nil
         session.lastAsked = seg
+        let refusedFrom = session.refusedFrom
         lock.unlock()
+
+        // googlevideo has refused this stream from an earlier segment on. When it limits a video
+        // it refuses everything past the first minute, for minutes at a time (seen 2026-12 on the
+        // VISIONOS urls; NewPipe#13824 is the same thing), and a failed segment only sends
+        // AVPlayer on to the next one: asked each time, the rest of
+        // the video went by as ~150 refused requests in 13 s, for every reload the watchdog
+        // made. They are answered here instead. Segments before the refused one still go out —
+        // the viewer can scrub back into the part that plays.
+        if let from = refusedFrom, seg >= from {
+            ahead?.abandon()
+            return nil
+        }
 
         var slot: PrefetchSlot?
         if let a = ahead {
@@ -880,9 +911,11 @@ final class StreamProxy: NSObject {
         var got: (v: Data?, a: Data?) = (nil, nil)
         if let s = slot { got = s.waitResult() }
         // Nothing read ahead, or the read-ahead failed (aborted when the stream was closed, then
-        // asked for again by a scrub back): fetch it here, on AVPlayer's time.
+        // asked for again by a scrub back): fetch it here, on AVPlayer's time. Not one googlevideo
+        // refused: asking again would only be refused again.
         let wasAhead = got.v != nil && got.a != nil
-        if !wasAhead && !isSuperseded(gen) {
+        let aheadRefused = slot.map { StreamProxy.failedHalf($0, got)?.timing.httpCode == 403 } ?? false
+        if !wasAhead && !aheadRefused && !isSuperseded(gen) {
             let s = PrefetchSlot(seg: seg)
             s.meter = true
             s.fill(vURL: session.videoURL, vr: vr, aURL: session.audioURL, ar: ar,
@@ -892,7 +925,17 @@ final class StreamProxy: NSObject {
         }
         let waitMs = Int(Date().timeIntervalSince(wait0) * 1000)
         guard let v = got.v, let a = got.a, let done = slot else {
+            let failed = slot.flatMap { StreamProxy.failedHalf($0, got) }
+            if let f = failed, f.timing.httpCode == 403, !isSuperseded(gen) {
+                lock.lock()
+                if session.refusedFrom.map({ seg < $0 }) ?? true { session.refusedFrom = seg }
+                lock.unlock()
+                DebugLog.log("StreamProxy", "hls seg \(seg)/\(info.segmentCount) REFUSED (\(f.name) HTTP 403) "
+                    + "after \(waitMs)ms — seg \(seg)+ of this stream answered here from now on")
+                return nil
+            }
             DebugLog.log("StreamProxy", "hls seg \(seg)/\(info.segmentCount) FETCH FAILED after \(waitMs)ms"
+                + (failed.map { " (\($0.name) \($0.timing.status))" } ?? "")
                 + (isSuperseded(gen) ? " (superseded)" : ""))
             return nil
         }
@@ -909,6 +952,15 @@ final class StreamProxy: NSObject {
             + "a \(at.ms)ms\(at.reusedConnection ? "" : " FRESH tls \(at.tlsMs)ms")) "
             + "mux=\(muxMs)ms \((ts?.count ?? 0) / 1024)KB")
         return ts
+    }
+
+    // Which half of a segment fetch failed and how it ended, nil when both arrived. The audio
+    // half is only fetched once the video half is in, so a missing video half is the failure.
+    private static func failedHalf(_ slot: PrefetchSlot, _ got: (v: Data?, a: Data?))
+        -> (name: String, timing: CurlTiming)? {
+        if got.v == nil { return ("video", slot.vTiming) }
+        if got.a == nil { return ("audio", slot.aTiming) }
+        return nil
     }
 
     // Start fetching the segment after `asked`, for when AVPlayer asks for it. Not if the stream

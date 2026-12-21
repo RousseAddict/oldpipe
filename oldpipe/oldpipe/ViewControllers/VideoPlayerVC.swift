@@ -668,6 +668,16 @@ class VideoPlayerVC: UIViewController, UIActionSheetDelegate, UIAlertViewDelegat
             statusLabel?.text = "Connection lost \u{2022} tap to retry"
             statusLabel?.isHidden = false
             playBtn?.isHidden = false
+        case .refused:
+            // YouTube refused the stream again on fresh URLs: it is limiting this video for now.
+            // Said as the Downloads list says it, rather than as a connection problem. A tap
+            // still retries, with fresh URLs, once the viewer thinks it worth it.
+            hideSpinner()
+            streamsStale = true
+            detachLayer()
+            statusLabel?.text = "Refused by YouTube \u{2022} retry later"
+            statusLabel?.isHidden = false
+            playBtn?.isHidden = false
         }
     }
 

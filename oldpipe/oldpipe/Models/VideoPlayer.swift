@@ -53,6 +53,11 @@ class VideoPlayer {
     private var recoveryAttempts = 0
     private(set) var recovering = false
     private var recoveryTimer: Timer?
+    // A refusal already had its one fresh resolve (see beginRecovery). Kept across the reload a
+    // recovery drives — the clock "moving" on the first tick after it resets recoveryAttempts,
+    // so that counter cannot carry this — and cleared by any other load: a retry tap, another
+    // video.
+    private var refusalRetried = false
 
     // The URL the current item was loaded from: a StreamProxy route for a stream or a
     // downloaded HD bundle, a file URL otherwise. nil when nothing is loaded.
@@ -92,6 +97,9 @@ class VideoPlayer {
         case reconnecting(attempt: Int)
         case recovered
         case failed
+        // googlevideo refused the stream (HTTP 403) on freshly resolved URLs too: YouTube is
+        // limiting this video for now, which no reconnect changes (see beginRecovery).
+        case refused
     }
     // Set by the frontmost player VC (last-writer-wins, like onAdvance) so it can say
     // "Reconnecting…" instead of showing a dead frame. Recovery runs with or without it.
@@ -389,7 +397,10 @@ class VideoPlayer {
         lastTickSeconds = -1
         stalledTicks = 0
         rateZeroTicks = 0
-        if !recovering { recoveryAttempts = 0 }
+        if !recovering {
+            recoveryAttempts = 0
+            refusalRetried = false
+        }
         stats.begin(video: video, url: url, isLocal: isLocal, continuing: continuesStats)
         updateNowPlayingInfo()
         startTicker()
@@ -862,6 +873,13 @@ class VideoPlayer {
             return false
         }
         stalledTicks += 1
+        // Stopped where googlevideo refused the stream: that is not going to clear by itself,
+        // so there is nothing to wait out the usual 8 s for. Two ticks, not one, so a refusal
+        // the player is merely approaching while it re-buffers is not taken for one it hit.
+        if stalledTicks >= 2, let seg = refusedSegment {
+            beginRecovery(reason: "stopped at seg \(seg), refused by YouTube")
+            return true
+        }
         // A live stream that ran dry, for the debug trail (it usually picks up by itself).
         if isLiveStream, stalledTicks == 3 || stalledTicks % 5 == 0 {
             DebugLog.log("VideoPlayer", "live stalled \(stalledTicks)s at \(Int(cur))s (keepUp=\(item?.isPlaybackLikelyToKeepUp ?? false) empty=\(item?.isPlaybackBufferEmpty ?? false) rate=\(player?.rate ?? -1))")
@@ -874,6 +892,24 @@ class VideoPlayer {
     // Tear down the dead stream and schedule a re-resolve from the position we got to.
     private func beginRecovery(reason: String) {
         guard let video = currentVideo, !isLocal else { return }
+        // googlevideo refused the stream (HTTP 403, see StreamProxy.makeSegment). A refusal can
+        // be an expired URL — a video left paused for hours — which the fresh resolve below
+        // cures, so the first one is reconnected like any drop. One that comes back on the fresh
+        // URLs is YouTube limiting this video, which refuses everything past the first minute for
+        // a while: another reconnect would only be refused again, and the viewer was left
+        // watching a frame that never moved. Stop, keep the position, and say so — the
+        // download path's rule too (OfflineDownloader: a 403 that survives one refresh).
+        if let seg = refusedSegment {
+            if refusalRetried {
+                DebugLog.log("VideoPlayer", "refused by YouTube id=\(video.id) at seg \(seg) on fresh urls too — stopping at \(Int(currentSeconds))s")
+                saveResume()
+                abandonLoad()
+                releaseAwake()
+                onRecovery?(video.id, .refused)
+                return
+            }
+            refusalRetried = true
+        }
         guard recoveryAttempts < VideoPlayer.maxRecoveryAttempts else {
             DebugLog.log("VideoPlayer", "recovery GIVING UP id=\(video.id) after \(recoveryAttempts) attempts")
             // Unlike a load that never started, this video did play — keep the position so
@@ -961,6 +997,13 @@ class VideoPlayer {
         recoveryAttempts = 0
         stalledTicks = 0
         lastTickSeconds = -1
+    }
+
+    // The segment googlevideo refused on the stream playing, once the player has reached it
+    // (StreamProxy.refusal); nil otherwise, and always for a local file.
+    private var refusedSegment: Int? {
+        guard !isLocal, let url = loadedURL else { return nil }
+        return StreamProxy.shared.refusal(for: url)
     }
 
     // MARK: - Proxy listener moved
