@@ -358,7 +358,7 @@ class VideoPlayerVC: UIViewController, UIActionSheetDelegate, UIAlertViewDelegat
         // Back onto a page whose streams were already in (Navigator popped to it).
         if opensDownloadPicker && !streamsLoading && !streams.isEmpty {
             opensDownloadPicker = false
-            downloadTapped()
+            presentDownloadPicker()
         }
 
         // A download started here may still be running in the manager after we navigated
@@ -1387,7 +1387,23 @@ class VideoPlayerVC: UIViewController, UIActionSheetDelegate, UIAlertViewDelegat
             downloadBtn?.isEnabled = true
             downloadBtn?.backgroundColor = UIColor(red: 0.15, green: 0.4, blue: 0.15, alpha: 1)
         } else {
-            downloadBtn?.setTitle("Download", for: .normal)
+            // Where the download queue has this video: on its way ("Queued • 2nd",
+            // "Downloading 34%..."), stopped (a tap resumes it at the same quality), or not
+            // asked for at all.
+            let title: String
+            switch DownloadManager.jobState(for: video.id) {
+            case .queued?, .running?:
+                title = downloadingTitle()
+            case .paused?:
+                // The action, like Retry's: "Paused • 40%" is the status line's job — beside the
+                // Cast button the button has no room for both.
+                title = "Resume Download"
+            case .failed?:
+                title = "Retry Download"
+            case nil:
+                title = "Download"
+            }
+            downloadBtn?.setTitle(title, for: .normal)
             downloadBtn?.isEnabled = true
             downloadBtn?.backgroundColor = UIColor(red: 0.20, green: 0.20, blue: 0.20, alpha: 1)
         }
@@ -2365,13 +2381,21 @@ class VideoPlayerVC: UIViewController, UIActionSheetDelegate, UIAlertViewDelegat
             guard PhotoExporter.shared.canStop(id) else { return }
             sheet.destructiveButtonIndex = sheet.addButton(withTitle: "Stop Saving to Photos")
         } else if DownloadManager.isDownloading(id) {
-            guard !DownloadManager.isAudioOnly(id) else { return }   // no video for Photos
-            if PhotoExporter.shared.isPending(id) {
-                sheet.title = "It goes to Photos once it has downloaded."
-                sheet.destructiveButtonIndex = sheet.addButton(withTitle: "Don't Save to Photos")
-            } else {
-                sheet.addButton(withTitle: "Save to Photos When Done")
+            // A download on its way (queued or running): stop it for now, drop it, or send it
+            // to Photos once it is done (not an audio download: no video for Photos).
+            var head = DownloadManager.queueText(for: id)
+                ?? "Downloading \(Int(DownloadManager.progress(for: id) * 100))%"
+            sheet.addButton(withTitle: "Pause Download")
+            if !DownloadManager.isAudioOnly(id) {
+                if PhotoExporter.shared.isPending(id) {
+                    head += "\nIt goes to Photos once it has downloaded."
+                    sheet.addButton(withTitle: "Don't Save to Photos")
+                } else {
+                    sheet.addButton(withTitle: "Save to Photos When Done")
+                }
             }
+            sheet.title = head
+            sheet.destructiveButtonIndex = sheet.addButton(withTitle: "Cancel Download")
         } else if FileExporter.canExport(id) {
             let forPhotos = PhotoExporter.canExport(id)   // false for an audio-only download
             var lines = [[DownloadManager.qualityLabel(for: id), DownloadManager.fileSizeText(for: id)]
@@ -2555,6 +2579,19 @@ class VideoPlayerVC: UIViewController, UIActionSheetDelegate, UIAlertViewDelegat
                     self.observePhotoExport()
                 }, selector: #selector(BlockTarget.fire), userInfo: nil, repeats: false)
                 RunLoop.main.add(t, forMode: .common)
+            case "Pause Download":
+                DownloadManager.pause(video.id)
+                // The pause lands at the transfer's next progress tick; the poll picks it up.
+                statusLabel?.text = "Pausing..."
+                statusLabel?.isHidden = false
+            case "Cancel Download":
+                // Gone for good, files and all, the way a delete in Downloads is. The progress
+                // poll goes first, or its next tick reads the missing job as "Download failed".
+                if let t = objc_getAssociatedObject(self, &downloadPollKey) as? Timer { t.invalidate() }
+                DownloadManager.remove(video.id)
+                statusLabel?.text = "Download cancelled"
+                statusLabel?.isHidden = false
+                updateDownloadButton()
             case "Save to Photos When Done":
                 PhotoExporter.shared.saveWhenDownloaded(video.id)
                 downloadBtn?.setTitle(downloadingTitle(), for: .normal)
@@ -3458,10 +3495,10 @@ class VideoPlayerVC: UIViewController, UIActionSheetDelegate, UIAlertViewDelegat
             self.restoreCaptionSelection()
             completion?()
             // "Change Quality..." from Downloads: the picker the page was opened for. An empty
-            // answer still goes through downloadTapped, which says why there is nothing to pick.
+            // answer still opens it, which then says why there is nothing to pick.
             if self.opensDownloadPicker {
                 self.opensDownloadPicker = false
-                self.downloadTapped()
+                self.presentDownloadPicker()
             }
             // A > tap held while this request was in flight. startPlay also reports an empty
             // response, so the held tap ends in either playback or YouTube's reason.
@@ -4115,7 +4152,7 @@ class VideoPlayerVC: UIViewController, UIActionSheetDelegate, UIAlertViewDelegat
     // screen, else when they arrive (Navigator.openVideo(downloadPicker:)).
     func requestDownloadPicker() {
         if isViewLoaded, view.window != nil, !streamsLoading, !streams.isEmpty {
-            downloadTapped()
+            presentDownloadPicker()
         } else {
             opensDownloadPicker = true
         }
@@ -4128,10 +4165,32 @@ class VideoPlayerVC: UIViewController, UIActionSheetDelegate, UIAlertViewDelegat
             showFileSheet()
             return
         }
+        // A download that was paused or failed: carry on with it, same quality, no picker. Another
+        // quality is the Downloads row's "Change Quality...", or a delete and a fresh download.
+        if let state = DownloadManager.jobState(for: video.id), state == .paused || state == .failed {
+            DownloadManager.resume(video.id)
+            statusLabel?.text = "Resuming \(DownloadManager.qualityLabel(for: video.id))..."
+            statusLabel?.isHidden = false
+            updateDownloadButton()
+            observeDownload()
+            return
+        }
         // Busy or done: the button is where Save to Photos lives from here on.
         if DownloadManager.isDownloaded(video.id) || DownloadManager.isDownloading(video.id)
             || PhotoExporter.shared.isBusy(video.id) {
             showPhotosSheet()
+            return
+        }
+        presentDownloadPicker()
+    }
+
+    // The Download picker itself. Also opened straight from Downloads' "Change Quality..."
+    // (requestDownloadPicker), where a tap on the button would resume the stopped download
+    // instead — the one case the picker is wanted for a download that already exists.
+    private func presentDownloadPicker() {
+        // Not over a download on its way or done: those keep the button's own sheet.
+        guard !DownloadManager.isDownloaded(video.id), !DownloadManager.isDownloading(video.id) else {
+            downloadTapped()
             return
         }
         let choices = downloadChoices()
@@ -4421,9 +4480,9 @@ class VideoPlayerVC: UIViewController, UIActionSheetDelegate, UIAlertViewDelegat
 
     // "Downloading 45%...", or "Downloading 45%, then Photos" once a Save When Done is queued.
     private func downloadingTitle() -> String {
-        // Waiting its turn in the download queue: no percentage yet.
-        if DownloadManager.isQueued(video.id) {
-            return PhotoExporter.shared.isPending(video.id) ? "Queued, then Photos" : "Queued"
+        // Waiting its turn in the download queue: its place in line, no percentage yet.
+        if let wait = DownloadManager.queueText(for: video.id) {
+            return PhotoExporter.shared.isPending(video.id) ? "\(wait), then Photos" : wait
         }
         let pct = Int(DownloadManager.progress(for: video.id) * 100)
         return PhotoExporter.shared.isPending(video.id) ? "Downloading \(pct)%, then Photos"

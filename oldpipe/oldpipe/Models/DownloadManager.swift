@@ -329,6 +329,7 @@ class DownloadManager {
         j.handover = (choice.stream, audio, captions)
         jobs.append(j)
         saveJobs()
+        askNotificationPermissionOnce()
         DebugLog.log("Downloads", "queued id=\(id) \(choice.label) \(kind.rawValue)"
             + (same && onDisk != .none ? " (resuming what is on disk)" : "")
             + (runningId == nil ? "" : " — waits for \(runningId ?? "")"))
@@ -525,11 +526,13 @@ class DownloadManager {
                 store(j.video, complete: true)   // keeps the quality and audio flags
                 jobs.removeAll { $0 === j }
                 DebugLog.log("Downloads", "complete id=\(id) \(j.quality)")
+                notifyIfInBackground("Downloaded: \(j.video.title)")
             } else {
                 j.state = .failed
                 j.note = note.isEmpty ? OfflineDownloader.connectionText : note
                 j.handover = nil   // a retry asks for fresh links
                 DebugLog.log("Downloads", "failed id=\(id) at \(Int(j.progress * 100))%: \(j.note)")
+                notifyIfInBackground("Download stopped: \(j.video.title) \u{2014} \(j.note)")
             }
             // "Save to Photos When Done" waits on exactly this. Not for a pause or a requeue:
             // the download is not over. Audio is never a Photos candidate.
@@ -537,6 +540,36 @@ class DownloadManager {
         }
         saveJobs()
         pump()
+    }
+
+    // MARK: Notifications
+    //
+    // While the app is in the background, a download that finishes or fails — or a queue that
+    // has to wait because iOS ended the background time — says so with a local notification
+    // (UILocalNotification, iOS 4+). Nothing is posted while the app is in front: the row and
+    // the video page already show it.
+    //
+    // iOS 8 and later only show one with the user's permission, asked once, at the first
+    // download. Only the iOS 8 build asks: it is the one that runs there, and the call does not
+    // exist before iOS 8.
+    private static let notifyAskedKey = "download_notify_asked"
+
+    private static func askNotificationPermissionOnce() {
+        #if IOS8_TARGET
+        guard !UserDefaults.standard.bool(forKey: notifyAskedKey) else { return }
+        UserDefaults.standard.set(true, forKey: notifyAskedKey)
+        UIApplication.shared.registerUserNotificationSettings(
+            UIUserNotificationSettings(types: [.alert, .sound], categories: nil))
+        #endif
+    }
+
+    private static func notifyIfInBackground(_ text: String) {
+        guard UIApplication.shared.applicationState != .active else { return }
+        let n = UILocalNotification()
+        n.alertBody = text
+        n.soundName = UILocalNotificationDefaultSoundName
+        UIApplication.shared.presentLocalNotificationNow(n)
+        DebugLog.log("Downloads", "notified: \(text)")
     }
 
     // MARK: Background time
@@ -552,6 +585,7 @@ class DownloadManager {
             if let id = runningId, let j = job(id) {
                 j.stopping = .requeue
                 stopTransfer(id)
+                notifyIfInBackground("Downloads paused \u{2014} open oldpipe to carry on")
             }
             endBackgroundTask()
         })
