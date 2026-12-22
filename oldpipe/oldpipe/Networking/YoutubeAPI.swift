@@ -5,12 +5,13 @@ import Foundation
 // YouTube gates most innertube clients behind attestation (poToken/integrity). The ones that
 // still work without it:
 //   - WEB     : for search — returns twoColumnSearchResultsRenderer
-//   - ANDROID : player, first leg — the only un-gated client that still returns a MUXED format
-//               (itag 18), which direct play, downloads and Chromecast all need. Its
-//               adaptiveFormats are SABR-only (no `url`), so it yields 360p and nothing else.
-//   - VISIONOS: player, second leg — every adaptive tier with a plain url (what the HLS
-//               transmuxer needs), but `formats[]` is always empty, so no muxed format.
-// The two are COMPLEMENTARY, not alternatives: their stream lists are merged (see resolveStreams).
+//   - ANDROID : player, first leg — sent with player params "2AMB", it returns every adaptive
+//               tier AND the muxed itag 18, all with plain urls that serve their full length.
+//               Without the params its formats are SABR-only (no `url` at all).
+//   - VISIONOS: player, second leg, now only the fallback for a video ANDROID gives no adaptive
+//               tiers — its urls get refused past ~60 s of media on some videos, some days.
+// When ANDROID carries adaptive tiers it is used alone; otherwise the two lists are merged
+// (see resolveStreams).
 // For both mobile clients only a CURRENT clientVersion is accepted — a stale version comes back
 // FAILED_PRECONDITION, which is what made ANDROID look permanently dead in earlier notes.
 // ANDROID_VR was dropped in 2026-08: bot-gated (LOGIN_REQUIRED) on effectively every video.
@@ -43,6 +44,8 @@ class YoutubeAPI {
         let version: String
         let userAgent: String
         let deviceFields: [String: Any]
+        // The player request's opaque `params`, sent when not empty.
+        var params = ""
 
         // The `context.client` block for the request body.
         func context(visitorData: String) -> [String: Any] {
@@ -73,6 +76,12 @@ class YoutubeAPI {
     // 21.26.364 verified live 2026-08-27 over 9 videos: identical results to the previous
     // 21.03.36 (same playability, same format lists, itag 18 present on 8 of 9). Bumped as
     // insurance against the version ageing out, not as a fix for anything observed.
+    //
+    // params "2AMB" (protobuf field 59 = 1), what the Kodi YouTube add-on sends: without it, by
+    // 2026-12 ANDROID answered SABR-only on every video tried (no url at all, not even itag 18);
+    // with it, 11 of 11 fresh videos came back with 134/135/136/137 (or 298/299) + 140 + 18, all
+    // readable at 90% of their length, and the video "Refused by YouTube" on 2026-12-22 then
+    // downloaded whole as 140, 135 and 18, segment by segment at full speed.
     private static let androidVersion = "21.26.364"
     private static let androidPlayer = PlayerClient(
         name: "ANDROID",
@@ -83,10 +92,12 @@ class YoutubeAPI {
             "osName": "Android",
             "osVersion": "16",
             "androidSdkVersion": 36
-        ])
+        ],
+        params: "2AMB")
 
-    // Second player leg, source of every adaptive tier (134/135/136/137/140...)
-    // with a plain url, which is what the HLS transmux pipeline needs for >360p. `formats[]` is
+    // Second player leg, the fallback source of adaptive tiers (134/135/136/137/140...) for a
+    // video ANDROID gives none. On some videos, some days, its urls are refused (HTTP 403) past
+    // ~60 s of media whatever identity is sent — NewPipe#13824, Kodi add-on #1699. `formats[]` is
     // always empty here, so it can never supply a muxed stream. Same version rule as ANDROID:
     // a stale clientVersion returns FAILED_PRECONDITION, so bump visionOSVersion when HD breaks.
     //
@@ -98,6 +109,8 @@ class YoutubeAPI {
     // per HLS segment, that made playback die around the 1-minute mark with AVPlayer revising the
     // asset duration DOWN to whatever it managed to read. VISIONOS urls for the very same
     // videos/itags serve their full length. It also omits the AV1/39x tiers, which we never use.
+    // (2026-12-22: that cap was the same ~60 s refusal; sent "2AMB" like ANDROID, IOS urls read
+    // through to the end too.)
     private static let visionOSVersion = "1.02"
     private static let visionOSPlayer = PlayerClient(
         name: "VISIONOS",
@@ -254,16 +267,14 @@ class YoutubeAPI {
     private typealias PlayerLeg = (streams: [VideoStream], video: Video?, desc: String,
                                    failure: String, captions: [CaptionTrack])
 
-    // Two-leg resolution. ANDROID is the ONLY source of a muxed itag 18, but its
-    // adaptiveFormats are SABR-only, so it alone would cap every video at 360p and kill the
-    // quality sheet. The VISIONOS leg supplies the adaptive tiers and the two lists are MERGED — so
-    // downstream code finds both a progressive stream (direct play / download / cast) and the
-    // fMP4 tiers (HLS transmux) exactly as it did when ANDROID_VR returned both in one response.
+    // Two-leg resolution. ANDROID (with its "2AMB" params) normally carries everything: the muxed
+    // itag 18 (direct play / download / cast) and the fMP4 tiers (HLS transmux). It is then
+    // delivered on its own as soon as it lands; the VISIONOS request still runs, and its answer
+    // is dropped. When ANDROID has no adaptive tiers (SABR-only again, a gated video, a live
+    // stream), VISIONOS supplies them and the two lists are MERGED.
     // Both legs are queued at once, back to back on the serial high-priority lane. Queuing
     // VISIONOS only after ANDROID had answered left a gap in which the video page's `next`
     // request took the lane, so every video waited for its related list before it could play.
-    // If YouTube ever restores plain urls to ANDROID's adaptiveFormats, ANDROID is delivered on
-    // its own as soon as it lands; the VISIONOS request still runs, and its answer is dropped.
     // Refreshing visitorData is NOT a fix for a gated response and is never attempted — the gate
     // is per-video and server-side, and fires with a freshly minted token and with none at all.
     private static func resolveStreams(videoId: String,
@@ -307,8 +318,9 @@ class YoutubeAPI {
     // chaining the clients is resolveStreams' job.
     private static func performPlayer(videoId: String, client: PlayerClient,
                                       completion: @escaping ([VideoStream], Video?, String, String, [CaptionTrack]) -> Void) {
-        let payload = body(client: client.context(visitorData: cachedVisitorData),
-                           extra: ["videoId": videoId])
+        var extra: [String: Any] = ["videoId": videoId]
+        if !client.params.isEmpty { extra["params"] = client.params }
+        let payload = body(client: client.context(visitorData: cachedVisitorData), extra: extra)
         guard let jsonStr = toJSON(payload) else { completion([], nil, "", "Could not build request", []); return }
         let url = "\(baseURL)/player?prettyPrint=false"
         CurlFetcher.postJSON(url: url, body: jsonStr, headers: jsonHeaders,
