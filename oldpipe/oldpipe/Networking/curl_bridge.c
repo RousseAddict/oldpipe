@@ -6,6 +6,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <string.h>
+#include <strings.h>
 #include <unistd.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -15,6 +16,7 @@
 typedef struct {
     CURL *easy;
     struct curl_slist *headers;
+    long conn_flags;    /* CURL_BRIDGE_CONN_*, filled while watched (curl_bridge_watch_connection) */
 } CurlBridgeHandle;
 
 /* Shared DNS cache across all easy handles.
@@ -191,6 +193,46 @@ void curl_bridge_timing(CurlHandle handle, double *namelookup, double *connect,
 
 const char *curl_bridge_strerror(int code) {
     return curl_easy_strerror((CURLcode)code);
+}
+
+/* --- Why a connection was or was not reused --- */
+
+/* libcurl's own reports, matched as 8.20 words them (url.c, multi.c, conncache.c). A line is
+   not NUL-terminated, so its start is copied out first; every phrase sits near the start. */
+static int curl_bridge_conn_debug(CURL *e, curl_infotype type, char *data, size_t size, void *clientp) {
+    CurlBridgeHandle *h = (CurlBridgeHandle *)clientp;
+    (void)e;
+    if (!h || (type != CURLINFO_TEXT && type != CURLINFO_HEADER_IN)) return 0;
+    char line[160];
+    size_t n = size < sizeof(line) - 1 ? size : sizeof(line) - 1;
+    memcpy(line, data, n);
+    line[n] = 0;
+    if (type == CURLINFO_HEADER_IN) {
+        if (strncasecmp(line, "connection:", 11) == 0 && strcasestr(line + 11, "close"))
+            h->conn_flags |= CURL_BRIDGE_CONN_SERVER_CLOSE;
+    } else if (strstr(line, "Reusing existing")) {
+        h->conn_flags |= CURL_BRIDGE_CONN_REUSED;
+    } else if (strstr(line, "seems to be dead")) {
+        h->conn_flags |= CURL_BRIDGE_CONN_DEAD;
+    } else if (strstr(line, "left intact")) {
+        h->conn_flags |= CURL_BRIDGE_CONN_KEPT;
+    } else if (strstr(line, "pool is full")) {
+        h->conn_flags |= CURL_BRIDGE_CONN_POOL_FULL;
+    }
+    return 0;
+}
+
+void curl_bridge_watch_connection(CurlHandle handle) {
+    CurlBridgeHandle *h = (CurlBridgeHandle *)handle;
+    h->conn_flags = 0;
+    /* VERBOSE with a debug function: the reports go to the function, never to stderr. */
+    curl_easy_setopt(h->easy, CURLOPT_DEBUGFUNCTION, curl_bridge_conn_debug);
+    curl_easy_setopt(h->easy, CURLOPT_DEBUGDATA, h);
+    curl_easy_setopt(h->easy, CURLOPT_VERBOSE, 1L);
+}
+
+long curl_bridge_connection_flags(CurlHandle handle) {
+    return ((CurlBridgeHandle *)handle)->conn_flags;
 }
 
 /* --- Raw TLS socket (CONNECT_ONLY) — Chromecast CASTV2 --- */

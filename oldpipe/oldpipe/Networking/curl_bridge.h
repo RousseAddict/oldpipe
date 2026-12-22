@@ -41,6 +41,18 @@ void        curl_bridge_timing(CurlHandle h, double *namelookup, double *connect
                                double *appconnect, double *total);
 const char *curl_bridge_strerror(int code);
 
+/* --- Why a connection was or was not reused ---
+   The timings above say THAT a transfer opened a new connection; these say why. Watching
+   turns on libcurl's verbose reports for this handle and keeps only a bitmask of the few that
+   matter, so no text reaches Swift. Read the flags after perform. */
+#define CURL_BRIDGE_CONN_REUSED      1   /* rode a connection out of the shared cache */
+#define CURL_BRIDGE_CONN_DEAD        2   /* a cached connection was waiting but had died idle */
+#define CURL_BRIDGE_CONN_KEPT        4   /* afterwards the connection went back to the cache */
+#define CURL_BRIDGE_CONN_POOL_FULL   8   /* afterwards the cache was over its limit */
+#define CURL_BRIDGE_CONN_SERVER_CLOSE 16 /* the server answered "Connection: close" */
+void        curl_bridge_watch_connection(CurlHandle h);
+long        curl_bridge_connection_flags(CurlHandle h);
+
 /* --- Raw TLS socket (CONNECT_ONLY) — used by the Chromecast CASTV2 client ---
    Chromecast speaks a length-prefixed protobuf protocol over a raw TLS socket on
    port 8009. libcurl's CURLOPT_CONNECT_ONLY performs the TLS handshake (OpenSSL,

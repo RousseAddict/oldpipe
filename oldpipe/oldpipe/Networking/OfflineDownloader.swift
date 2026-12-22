@@ -23,7 +23,8 @@ import Foundation
 //     picks up where it stopped instead of restarting a 90MB transfer.
 //   * Memory stays flat — at most two ~1.4MB segments are in RAM at a time (the one being
 //     muxed and the one being read ahead of it), plus the previous segment's audio (a few
-//     hundred KB, see audioPlan), which an iPhone 4S can take.
+//     hundred KB, see audioPlan), which an iPhone 4S can take. An audio-only download holds
+//     two batches of up to 1 MB instead (see audioBatch).
 //   * Progress is exact — segments done / segments total, not a byte estimate.
 
 // Running totals for one download, logged per segment and summarised at the end. The
@@ -462,7 +463,11 @@ final class OfflineDownloader {
         var refreshedAtSeg = -1     // as in run()
         var seg = 0
         var done = 0
-        // Read-ahead, exactly as in run() — see PrefetchSlot.
+        // The last batch read (see audioBatch): the segments after the first are cut from it
+        // with no request of their own.
+        var batch: HeldAudio?
+        // The NEXT batch, read ahead while this one's segments are muxed — see PrefetchSlot.
+        // Its `seg` is the batch's first segment.
         var pending: PrefetchSlot?
         defer { pending?.abandonAndDrain() }
         while seg < total {
@@ -483,56 +488,92 @@ final class OfflineDownloader {
                 setFailure(key, unreadableText)
                 return false
             }
+            let segLen = Int(ar.end - ar.start + 1)
 
-            let abort: () -> Bool = { isCancelled(key) }
-            let stall0 = Date()
-            let slot: PrefetchSlot
-            if let p = pending, p.seg == seg {
-                slot = p
+            let blob: Data
+            var readText = "held"
+            if let b = batch, ar.start >= b.start, ar.end < b.start + Int64(b.data.count) {
+                let from = Int(ar.start - b.start)
+                blob = b.data.subdata(in: from..<(from + segLen))
             } else {
-                pending?.abandonAndDrain()
-                slot = PrefetchSlot(seg: seg)
-                slot.fill(vURL: nil, vr: nil, aURL: aURL, ar: ar, abort: abort)
-            }
-            pending = nil
-            let fetched = slot.waitResult().a
-            let stallMs = Int(Date().timeIntervalSince(stall0) * 1000)
-            stats.stallMs += stallMs
-            let aTime = slot.aTiming
+                let abort: () -> Bool = { isCancelled(key) }
+                let stall0 = Date()
+                let slot: PrefetchSlot
+                if let p = pending, p.seg == seg {
+                    slot = p
+                } else {
+                    pending?.abandonAndDrain()
+                    guard let br = audioBatch(info, from: seg, total: total, dir: dir) else {
+                        DebugLog.log("Offline", "id=\(video.id) FAILED — no audio range for seg \(seg)")
+                        setFailure(key, unreadableText)
+                        return false
+                    }
+                    slot = PrefetchSlot(seg: seg)
+                    slot.aTiming.watchConnection = true
+                    slot.fill(vURL: nil, vr: nil, aURL: aURL, ar: (start: br.start, end: br.end), abort: abort)
+                }
+                pending = nil
+                let fetched = slot.waitResult().a
+                let stallMs = Int(Date().timeIntervalSince(stall0) * 1000)
+                stats.stallMs += stallMs
+                let aTime = slot.aTiming
 
-            guard let blob = fetched else {
-                if isCancelled(key) { return false }
-                // Same 403 rule as run(): a refusal that survives one refresh is the server-side
-                // clamp, which no further refresh can get past.
-                if aTime.httpCode == 403 && refreshedAtSeg == seg {
-                    DebugLog.log("Offline", "id=\(video.id) FAILED — audio seg \(seg) still refused "
-                        + "with a fresh url (\(aTime.status)): YouTube is limiting this video, retry later")
-                    setFailure(key, refusedText)
+                guard let got = fetched else {
+                    if isCancelled(key) { return false }
+                    // Same 403 rule as run(): a refusal that survives one refresh is the server-side
+                    // clamp, which no further refresh can get past.
+                    if aTime.httpCode == 403 && refreshedAtSeg == seg {
+                        DebugLog.log("Offline", "id=\(video.id) FAILED — audio seg \(seg) still refused "
+                            + "with a fresh url (\(aTime.status)): YouTube is limiting this video, retry later")
+                        setFailure(key, refusedText)
+                        return false
+                    }
+                    guard refreshesLeft > 0, let a = refreshAudio(video.id, aItag: aStream.itag) else {
+                        DebugLog.log("Offline", "id=\(video.id) FAILED — audio seg \(seg) unfetchable (\(aTime.status))")
+                        setFailure(key, unfetchableText(aTime))
+                        return false
+                    }
+                    refreshesLeft -= 1
+                    refreshedAtSeg = seg
+                    aURL = a.url
+                    DebugLog.log("Offline", "id=\(video.id) audio seg \(seg) failed (\(aTime.status)), "
+                        + "refreshed url (\(refreshesLeft) left)")
+                    continue
+                }
+                // Every batch starts at its first segment's offset and covers at least that
+                // segment (rangeFetch returns exactly the range asked for), but a short blob
+                // would be muxed into a corrupt segment, so it is checked.
+                guard got.count >= segLen else {
+                    DebugLog.log("Offline", "id=\(video.id) FAILED — audio seg \(seg) read \(got.count) "
+                        + "bytes, needs \(segLen)")
+                    setFailure(key, unreadableText)
                     return false
                 }
-                guard refreshesLeft > 0, let a = refreshAudio(video.id, aItag: aStream.itag) else {
-                    DebugLog.log("Offline", "id=\(video.id) FAILED — audio seg \(seg) unfetchable (\(aTime.status))")
-                    setFailure(key, unfetchableText(aTime))
-                    return false
-                }
-                refreshesLeft -= 1
-                refreshedAtSeg = seg
-                aURL = a.url
-                DebugLog.log("Offline", "id=\(video.id) audio seg \(seg) failed (\(aTime.status)), "
-                    + "refreshed url (\(refreshesLeft) left)")
-                continue
-            }
+                batch = HeldAudio(start: ar.start, data: got)
+                blob = got.count == segLen ? got : got.subdata(in: 0..<segLen)
+                stats.note(aTime, bytes: got.count)
 
-            // Fetch the next segment while this one is muxed and written.
-            if seg + 1 < total, !isCancelled(key),
-               fileSize((dir as NSString).appendingPathComponent("seg\(seg + 1).ts")) == 0,
-               let nar = HLSTransmuxer.audioRange(info, seg: seg + 1) {
-                let next = PrefetchSlot(seg: seg + 1)
-                let naURL = aURL        // copy: `aURL` is a var the refresh path rewrites
-                pending = next
-                prefetchQueue.async {
-                    next.fill(vURL: nil, vr: nil, aURL: naURL, ar: nar, abort: abort)
+                // Read the batch after this one right away: this one's other segments come out
+                // of memory, so the network would otherwise sit idle while they are muxed.
+                let batchEnd = ar.start + Int64(got.count) - 1
+                var next = seg + 1
+                while next < total, let r = HLSTransmuxer.audioRange(info, seg: next), r.end <= batchEnd {
+                    next += 1
                 }
+                if next < total, !isCancelled(key),
+                   fileSize((dir as NSString).appendingPathComponent("seg\(next).ts")) == 0,
+                   let nbr = audioBatch(info, from: next, total: total, dir: dir) {
+                    let slotNext = PrefetchSlot(seg: next)
+                    slotNext.aTiming.watchConnection = true
+                    let naURL = aURL        // copy: `aURL` is a var the refresh path rewrites
+                    pending = slotNext
+                    prefetchQueue.async {
+                        slotNext.fill(vURL: nil, vr: nil, aURL: naURL, ar: (start: nbr.start, end: nbr.end),
+                                      abort: abort)
+                    }
+                }
+                readText = "read \(next - seg) segs \(got.count / 1024) KB fetch=\(aTime.ms)ms stall=\(stallMs)ms"
+                    + "\(aTime.reusedConnection ? " (reused)" : " FRESH tls \(aTime.tlsMs)ms") conn=\(aTime.connText)"
             }
 
             let mux0 = Date()
@@ -551,12 +592,9 @@ final class OfflineDownloader {
             }
             let writeMs = Int(Date().timeIntervalSince(write0) * 1000)
 
-            stats.note(aTime, bytes: blob.count)
             stats.muxMs += muxMs
             stats.writeMs += writeMs
-            DebugLog.log("Offline", "audio seg \(seg)/\(total) fetch=\(aTime.ms)ms stall=\(stallMs)ms"
-                + "\(aTime.reusedConnection ? " (reused)" : " FRESH tls \(aTime.tlsMs)ms") "
-                + "mux=\(muxMs)ms write=\(writeMs)ms")
+            DebugLog.log("Offline", "audio seg \(seg)/\(total) \(readText) mux=\(muxMs)ms write=\(writeMs)ms")
 
             seg += 1; done += 1
             report(done, total, progress)
@@ -596,6 +634,34 @@ final class OfflineDownloader {
         var rest: (start: Int64, end: Int64)? = nil
         if upTo <= ar.end { rest = (start: upTo, end: ar.end) }
         return (prefix, rest)
+    }
+
+    // Audio-only downloads read up to this much per request, several segments at a time. A
+    // segment is one ~5-10 s fragment, ~80-160 KB at 128 kbit/s, and reading them one by one
+    // made the per-request cost the download's main cost: on a phone whose connections are not
+    // kept between requests (an iPhone on iOS 12, 2026-12-22: 81 of 81), each paid a TCP + TLS
+    // handshake, 11.6 s of a 35 s download, plus a round trip. 1 MB is ~60 s of audio, well
+    // inside the burst googlevideo serves at full speed before throttling a request (see
+    // download-quality notes: ranged reads of 1-2 MB ran at ~6 MB/s).
+    private static let audioBatchBytes: Int64 = 1_048_576
+
+    // The batch that starts at segment `first`: it and the consecutive segments after it that
+    // are not on disk yet, up to audioBatchBytes (always at least `first`). Audio-only
+    // fragments sit back to back in the file, so a batch is one byte range.
+    private static func audioBatch(_ info: HLSStreamInfo, from first: Int, total: Int, dir: String)
+        -> (start: Int64, end: Int64)? {
+        guard let r0 = HLSTransmuxer.audioRange(info, seg: first) else { return nil }
+        var end = r0.end
+        var last = first
+        while last + 1 < total,
+              fileSize((dir as NSString).appendingPathComponent("seg\(last + 1).ts")) == 0,
+              let r = HLSTransmuxer.audioRange(info, seg: last + 1),
+              r.start == end + 1,
+              r.end - r0.start + 1 <= audioBatchBytes {
+            end = r.end
+            last += 1
+        }
+        return (r0.start, end)
     }
 
     private static func audioHead(_ aURL: String, end: Int64, key: String) -> HLSStreamInfo? {

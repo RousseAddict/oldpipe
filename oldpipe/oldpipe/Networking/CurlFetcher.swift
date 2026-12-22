@@ -70,6 +70,21 @@ final class CurlTiming {
     var status: String {
         return curlCode != 0 ? "curl error \(curlCode) (HTTP \(httpCode))" : "HTTP \(httpCode)"
     }
+    // Set before the transfer to have it report what happened to its connection
+    // (curl_bridge_watch_connection). The offline downloader watches; playback does not.
+    var watchConnection = false
+    var connFlags: Int32 = 0
+    // "how it got its connection/what became of it": reused, new, or dead (one was waiting in
+    // the cache but had died while idle), then kept, server-close, pool-full or closed. A run
+    // of new/kept means the connection is kept yet still not there for the next transfer.
+    var connText: String {
+        let f = connFlags
+        let start = f & CURL_BRIDGE_CONN_REUSED != 0 ? "reused" : f & CURL_BRIDGE_CONN_DEAD != 0 ? "dead" : "new"
+        let end = f & CURL_BRIDGE_CONN_KEPT != 0 ? "kept"
+            : f & CURL_BRIDGE_CONN_SERVER_CLOSE != 0 ? "server-close"
+            : f & CURL_BRIDGE_CONN_POOL_FULL != 0 ? "pool-full" : "closed"
+        return "\(start)/\(end)"
+    }
 }
 
 final class CurlRangeCtx {
@@ -216,6 +231,7 @@ class CurlFetcher {
         "Range: bytes=\(start)-\(end)".withCString { curl_bridge_add_header(h, $0) }
         curl_bridge_set_write_fn(h, curlRangeWriteCallback, ctxPtr)
         curl_bridge_set_progress_fn(h, curlRangeProgressCallback, ctxPtr)
+        if timing?.watchConnection == true { curl_bridge_watch_connection(h) }
 
         pauseFeed()
         // The write callback reopens it on the first body byte; this covers a transfer that
@@ -231,6 +247,7 @@ class CurlFetcher {
             curl_bridge_timing(h, &t.namelookup, &t.connect, &t.appconnect, &t.total)
             t.httpCode = Int(code)
             t.curlCode = Int32(rc)
+            t.connFlags = Int32(curl_bridge_connection_flags(h))
         }
         let want = end - start + 1
         guard rc == 0, code == 206, !ctx.aborted, Int64(ctx.data.count) == want else { return nil }
