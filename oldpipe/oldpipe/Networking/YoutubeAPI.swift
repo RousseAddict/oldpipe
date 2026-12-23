@@ -1184,6 +1184,57 @@ class YoutubeAPI {
 
     // MARK: - Player response parsing
 
+    // Which audio track an audio format is (VideoStream.audioKind). The url's `xtags` says it
+    // outright — `acont=dubbed:lang=fr`, `acont=original:lang=en` (percent-encoded in the url) —
+    // and is preferred. Without it the `audioTrack` block is read instead: "fr.3" gives the
+    // language, and the original is the default track. That default only means "original"
+    // because every player request here says hl=en: asked in French, ANDROID marks the FRENCH
+    // dub as the default (probed 2026-12-23), so this must never be read with another hl.
+    private static func labelAudioTrack(_ s: inout VideoStream, _ trackValue: Any?) {
+        if let track = dict(trackValue) {
+            let id = str(track["id"]) ?? ""
+            let name = str(track["displayName"]) ?? ""
+            s.audioTrackId = id
+            s.audioName = name
+            s.audioLang = String(id.prefix { $0 != "." })
+            let isDefault = (track["audioIsDefault"] as? NSNumber)?.boolValue ?? false
+            s.audioKind = isDefault || name.lowercased().contains("original") ? .original : .dubbed
+        }
+        guard let tags = xtags(s.url) else { return }
+        if let kind = tags["acont"] { s.audioKind = AudioKind(rawValue: kind) ?? .secondary }
+        if let lang = tags["lang"], !lang.isEmpty { s.audioLang = lang }
+    }
+
+    // A googlevideo url's `xtags` as a dictionary: "acont%3Ddubbed%3Alang%3Dfr" → [acont: dubbed,
+    // lang: fr]. nil when the url has none (one audio track, or a video format).
+    private static func xtags(_ url: String) -> [String: String]? {
+        guard let start = url.range(of: "xtags=") else { return nil }
+        let raw = url[start.upperBound...].prefix { $0 != "&" }
+        guard !raw.isEmpty else { return nil }
+        var out: [String: String] = [:]
+        for pair in percentDecoded(String(raw)).split(separator: ":") {
+            let kv = pair.split(separator: "=", maxSplits: 1)
+            if kv.count == 2 { out[String(kv[0])] = String(kv[1]) }
+        }
+        return out.isEmpty ? nil : out
+    }
+
+    // %XX unescaping by hand: String.removingPercentEncoding is iOS 7+.
+    private static func percentDecoded(_ s: String) -> String {
+        var bytes: [UInt8] = []
+        var it = Array(s.utf8)[...]
+        while let b = it.popFirst() {
+            if b == 37, it.count >= 2,                       // "%"
+               let hex = UInt8(String(decoding: it.prefix(2), as: UTF8.self), radix: 16) {
+                bytes.append(hex)
+                it = it.dropFirst(2)
+            } else {
+                bytes.append(b)
+            }
+        }
+        return String(decoding: bytes, as: UTF8.self)
+    }
+
     // returns (streams, video details, description, playabilityStatus, user-facing failure
     // reason, caption tracks)
     private static func parsePlayerResponse(_ data: Data, videoId: String) -> ([VideoStream], Video?, String, String, String, [CaptionTrack]) {
@@ -1251,13 +1302,11 @@ class YoutubeAPI {
             for key in ["formats", "adaptiveFormats"] {
                 guard let formats = sd[key] as? [[String: Any]] else { continue }
                 for fmt in formats {
-                    // The adaptive leg lists one audio format PER language (auto-dubbed tracks)
-                    // plus a DRC (compressed-loudness) duplicate of the original. Everything
-                    // downstream assumes `first { itag == 140 }` IS the audio track, so keep
-                    // only the original, non-DRC one — otherwise HLS playback can end up muxing
-                    // a random dubbed language.
-                    if let track = dict(fmt["audioTrack"]),
-                       !((track["audioIsDefault"] as? NSNumber)?.boolValue ?? false) { continue }
+                    // A dubbed video lists its audio formats once per language, and the
+                    // original's once more as a DRC (compressed-loudness) duplicate. Every
+                    // language is kept, labelled (VideoStream.audioKind), for the Audio menu and
+                    // the Settings language to pick from — StreamPick decides which one plays,
+                    // never "the first itag 140". The DRC duplicates are dropped.
                     if (fmt["isDrc"] as? NSNumber)?.boolValue ?? false { continue }
                     if str(fmt["url"])?.isEmpty ?? true { formatsWithoutURL += 1 }
                     guard let url = str(fmt["url"]), !url.isEmpty else { continue }
@@ -1277,11 +1326,13 @@ class YoutubeAPI {
                         return Int64(str(r["end"]) ?? "")
                             ?? (r["end"] as? NSNumber)?.int64Value ?? -1
                     }
-                    streams.append(VideoStream(url: url, itag: itag, mimeType: mime,
-                                               quality: quality, contentLength: clen,
-                                               initEnd: rangeEnd(fmt["initRange"]),
-                                               indexEnd: rangeEnd(fmt["indexRange"]),
-                                               fps: (fmt["fps"] as? NSNumber)?.intValue ?? 0))
+                    var stream = VideoStream(url: url, itag: itag, mimeType: mime,
+                                             quality: quality, contentLength: clen,
+                                             initEnd: rangeEnd(fmt["initRange"]),
+                                             indexEnd: rangeEnd(fmt["indexRange"]),
+                                             fps: (fmt["fps"] as? NSNumber)?.intValue ?? 0)
+                    if mime.hasPrefix("audio/") { labelAudioTrack(&stream, fmt["audioTrack"]) }
+                    streams.append(stream)
                 }
             }
         }

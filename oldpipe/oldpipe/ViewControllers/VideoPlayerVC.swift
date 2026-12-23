@@ -77,8 +77,18 @@ class VideoPlayerVC: UIViewController, UIActionSheetDelegate, UIAlertViewDelegat
     // dropped when the video has none, so the indices have to be captured as the sheet is
     // built rather than assumed. -1 = row absent.
     private var qualitySheetIndex = -1
+    private var audioSheetIndex = -1
     private var captionsSheetIndex = -1
     private var speedSheetIndex = -1
+    // The Audio submenu's rows, in order, as it was built (StreamPick.audioTracks).
+    private var pendingAudioTracks: [VideoStream] = []
+    // An audio track picked in the Audio menu for this video (VideoStream.audioKey; "" = the
+    // original). nil = none picked here. Reset per video.
+    private var pickedAudioKey: String?
+    // The track of the stream started from this page, mirrored onto the singleton (as
+    // activeItag is) so a recovery or a reopened page carries on in it. nil until something
+    // plays, and for a live stream.
+    private var activeAudioKey: String?
     // What the top-level sheet reports next to "Quality:". Tracks the user's pick (or the
     // automatic one) rather than being derived, because the playing stream is owned by the
     // singleton and a downloaded copy has no itag at all. Reset per video.
@@ -756,6 +766,8 @@ class VideoPlayerVC: UIViewController, UIActionSheetDelegate, UIAlertViewDelegat
         tabContentDirty = true
         activeQualityLabel = "Auto"   // the next video picks its own tier
         activeItag = nil
+        pickedAudioKey = nil          // and its own audio track
+        activeAudioKey = nil
         resetCaptions()   // the new video has its own track list (refetched by loadStreams)
 
         #if IOS7_TARGET || IOS8_TARGET
@@ -2398,7 +2410,8 @@ class VideoPlayerVC: UIViewController, UIActionSheetDelegate, UIAlertViewDelegat
             sheet.destructiveButtonIndex = sheet.addButton(withTitle: "Cancel Download")
         } else if FileExporter.canExport(id) {
             let forPhotos = PhotoExporter.canExport(id)   // false for an audio-only download
-            var lines = [[DownloadManager.qualityLabel(for: id), DownloadManager.fileSizeText(for: id)]
+            var lines = [[DownloadManager.qualityLabel(for: id), DownloadManager.audioLabel(for: id),
+                          DownloadManager.fileSizeText(for: id)]
                 .filter { !$0.isEmpty }.joined(separator: " \u{2022} ")]
             if forPhotos && PhotoExporter.shared.wasSaved(id) {
                 lines.append("Already saved to Photos once, so saving there again adds a second copy.")
@@ -2654,6 +2667,7 @@ class VideoPlayerVC: UIViewController, UIActionSheetDelegate, UIAlertViewDelegat
             guard buttonIndex != actionSheet.cancelButtonIndex else { return }
             let next: () -> Void
             if buttonIndex == qualitySheetIndex { next = { [weak self] in self?.showQualitySheet() } }
+            else if buttonIndex == audioSheetIndex { next = { [weak self] in self?.showAudioSheet() } }
             else if buttonIndex == captionsSheetIndex { next = { [weak self] in self?.showCaptionSheet() } }
             else if buttonIndex == speedSheetIndex { next = { [weak self] in self?.showSpeedSheet() } }
             else { return }
@@ -2687,6 +2701,11 @@ class VideoPlayerVC: UIViewController, UIActionSheetDelegate, UIAlertViewDelegat
                 let idx = qualitySheetMuxedRow ? buttonIndex - 1 : buttonIndex
                 if idx >= 0, idx < pendingHLSStreams.count { playHLS(pendingHLSStreams[idx]) }
             }
+        } else if actionSheet.tag == VideoPlayerVC.audioSheetTag {
+            // Audio sheet: pendingAudioTracks in order, then Cancel.
+            guard buttonIndex != actionSheet.cancelButtonIndex,
+                  buttonIndex >= 0, buttonIndex < pendingAudioTracks.count else { return }
+            selectAudio(pendingAudioTracks[buttonIndex])
         }
     }
 
@@ -2707,6 +2726,7 @@ class VideoPlayerVC: UIViewController, UIActionSheetDelegate, UIAlertViewDelegat
     // the TV while cast mode is on (startPlay).
 
     private static let castSessionSheetTag = 10   // UIActionSheet: the cast button while casting
+    private static let audioSheetTag = 11         // UIActionSheet: the Playback menu's Audio submenu
 
     @objc private func castTapped() {
         if cast.isActive {
@@ -3483,7 +3503,14 @@ class VideoPlayerVC: UIViewController, UIActionSheetDelegate, UIAlertViewDelegat
             self.streams = streams
             self.streamsFailure = streams.isEmpty ? failure : ""
             self.captionTracks = captions
-            DebugLog.log("Player", "getStreams result id=\(self.video.id) formats=\(streams.count) itags=\(streams.map { $0.itag }) failure=\"\(failure)\"")
+            // A dubbed video lists each audio itag once per language: the itags once each, and
+            // the tracks as a count with the one that would play.
+            var seenItags = Set<Int>()
+            let itags = streams.map { $0.itag }.filter { seenItags.insert($0).inserted }
+            let tracks = StreamPick.audioTracks(streams)
+            let audioNote = tracks.count > 1
+                ? " audioTracks=\(tracks.count) pick=\(self.audioStreamForHLS()?.audioTrackId ?? "-")" : ""
+            DebugLog.log("Player", "getStreams result id=\(self.video.id) formats=\(streams.count) itags=\(itags)\(audioNote) failure=\"\(failure)\"")
             if updateStatus {
                 self.statusLabel?.text = streams.isEmpty ? self.noStreamsMessage : self.playHint
             }
@@ -3530,13 +3557,23 @@ class VideoPlayerVC: UIViewController, UIActionSheetDelegate, UIAlertViewDelegat
     // formats: an adaptive match would be video-only and play silently.
     // The rules live in StreamPick, shared with the download queue (which re-picks from fresh
     // streams on a retry); these keep the page's call sites short.
-    private func preferredStream() -> VideoStream? { return StreamPick.preferred(streams) }
+    // All three follow the audio track (audioKey): with audio other than the original there is
+    // no muxed 360p, and 360p comes from the adaptive tier instead.
+    private func preferredStream() -> VideoStream? { return StreamPick.preferred(streams, audioKey: audioKey) }
 
     // MARK: - HLS quality selection (>360p via local transmux)
 
-    private func audioStreamForHLS() -> VideoStream? { return StreamPick.audioForHLS(streams) }
+    private func audioStreamForHLS() -> VideoStream? { return StreamPick.audioForHLS(streams, audioKey: audioKey) }
 
-    private func hlsQualityOptions() -> [VideoStream] { return StreamPick.hlsOptions(streams) }
+    private func hlsQualityOptions() -> [VideoStream] { return StreamPick.hlsOptions(streams, audioKey: audioKey) }
+
+    // The audio track this page plays and saves: one picked in its Audio menu, else the one the
+    // singleton is playing for this video (picked on an earlier visit, or by Settings when the
+    // video started from the mini bar or a playlist), else nil — Settings > Language decides.
+    private var audioKey: String? {
+        if let k = pickedAudioKey { return k }
+        return sp.isActive(video.id) ? sp.activeAudioKey : nil
+    }
 
     // Settings > Default Video Quality. Steps DOWN from the user's preferred tier through
     // 720p/480p if the exact match isn't available for this video, so playback still starts
@@ -3585,6 +3622,7 @@ class VideoPlayerVC: UIViewController, UIActionSheetDelegate, UIAlertViewDelegat
             return
         }
         qualitySheetIndex = -1
+        audioSheetIndex = -1
         captionsSheetIndex = -1
         speedSheetIndex = -1
         let sheet = UIActionSheet()
@@ -3592,6 +3630,13 @@ class VideoPlayerVC: UIViewController, UIActionSheetDelegate, UIAlertViewDelegat
         sheet.title = "Playback"
         if !hlsQualityOptions().isEmpty || preferredStream() != nil {
             qualitySheetIndex = sheet.addButton(withTitle: "Quality: \(activeQualityLabel)")
+        }
+        // Only for a video with more than one track, and not while casting (the TV plays the
+        // muxed file, which has the original audio only) nor once it is downloaded (a play tap
+        // then plays the copy on the device, in the track it was saved in).
+        if StreamPick.audioTracks(streams).count > 1, !cast.isActive, !DownloadManager.isDownloaded(video.id),
+           let a = audioStreamForHLS() {
+            audioSheetIndex = sheet.addButton(withTitle: "Audio: \(a.audioLabel)")
         }
         if !captionTracks.isEmpty {
             captionsSheetIndex = sheet.addButton(withTitle: "Captions: \(currentCaptionLabel())")
@@ -3642,6 +3687,40 @@ class VideoPlayerVC: UIViewController, UIActionSheetDelegate, UIAlertViewDelegat
     // Check-mark prefix for the row matching the current selection.
     private func mark(_ label: String) -> String {
         return (label == activeQualityLabel ? "\u{2713} " : "") + label
+    }
+
+    // MARK: - Audio track
+
+    // Second-level sheet: every audio track, the one in effect check-marked. The original
+    // first, then the other languages by name (YouTube lists them by code, then the original
+    // last).
+    private func showAudioSheet() {
+        let tracks = StreamPick.audioTracks(streams)
+        guard tracks.count > 1 else { return }
+        let current = audioStreamForHLS()?.audioKey
+        let originals = tracks.filter { $0.audioKind == .original }
+        pendingAudioTracks = originals
+            + tracks.filter { $0.audioKind != .original }.sorted { $0.audioLabel < $1.audioLabel }
+        let sheet = UIActionSheet()
+        sheet.delegate = self
+        sheet.title = "Audio"
+        for t in pendingAudioTracks {
+            sheet.addButton(withTitle: (t.audioKey == current ? "\u{2713} " : "") + t.audioLabel)
+        }
+        sheet.cancelButtonIndex = sheet.addButton(withTitle: "Cancel")
+        sheet.tag = VideoPlayerVC.audioSheetTag
+        showMenu(sheet)
+    }
+
+    // A track picked in the Audio menu: the video plays again in it, from where it was, at the
+    // quality in effect, the way a quality change restarts it. startPlay finds that tier in
+    // activeItag; at 360p it moves between the muxed file (original audio only) and the
+    // adaptive 360p tier as the track needs, because preferredStream() follows the track.
+    private func selectAudio(_ track: VideoStream) {
+        if track.audioKey == audioStreamForHLS()?.audioKey, sp.isActive(video.id) { return }
+        pickedAudioKey = track.audioKey
+        DebugLog.log("Player", "id=\(video.id) audio picked \(track.audioTrackId) \(track.audioKind.rawValue)")
+        playTapped()
     }
 
     // MARK: - Playback speed
@@ -3919,6 +3998,10 @@ class VideoPlayerVC: UIViewController, UIActionSheetDelegate, UIAlertViewDelegat
         }
         activeQualityLabel = qualityLabel(vStream)
         activeItag = vStream.itag
+        activeAudioKey = aStream.audioKey
+        if StreamPick.audioTracks(streams).count > 1 {
+            DebugLog.log("Player", "id=\(video.id) HLS itag=\(vStream.itag) audio=\(aStream.audioTrackId) \(aStream.audioKind.rawValue)")
+        }
         playBtn?.isHidden = true
         statusLabel?.text = "Loading stream..."
         statusLabel?.isHidden = false
@@ -4026,6 +4109,7 @@ class VideoPlayerVC: UIViewController, UIActionSheetDelegate, UIAlertViewDelegat
             }
             activeQualityLabel = "Live"
             activeItag = nil
+            activeAudioKey = nil
             playBtn?.isHidden = true
             statusLabel?.text = "Loading live stream..."
             statusLabel?.isHidden = false
@@ -4072,6 +4156,7 @@ class VideoPlayerVC: UIViewController, UIActionSheetDelegate, UIAlertViewDelegat
 
         activeQualityLabel = "360p"
         activeItag = StreamTiers.muxed360
+        activeAudioKey = ""   // the muxed file has the original audio only
         playBtn?.isHidden = true
         statusLabel?.isHidden = false
         showSpinner()
@@ -4109,11 +4194,15 @@ class VideoPlayerVC: UIViewController, UIActionSheetDelegate, UIAlertViewDelegat
     // video-only H.264 tier that OfflineDownloader transmuxes against the DASH audio track.
     // Everything this video can be saved as, ascending — see DownloadChoice, which the download
     // queue also uses to find the same tier again in fresh streams.
-    private func downloadChoices() -> [DownloadChoice] { return DownloadChoice.videoChoices(streams) }
+    private func downloadChoices() -> [DownloadChoice] {
+        return DownloadChoice.videoChoices(streams, audioKey: audioKey)
+    }
 
     // The audio-only choice, listed in its own section: a different KIND of download, not a
     // resolution below 360p.
-    private func audioDownloadChoice() -> DownloadChoice? { return DownloadChoice.audioChoice(streams) }
+    private func audioDownloadChoice() -> DownloadChoice? {
+        return DownloadChoice.audioChoice(streams, audioKey: audioKey)
+    }
 
     // Which row opens selected: whatever was confirmed last time. An exact label match first,
     // so "Audio only" and "720p60" both come back as themselves; otherwise the closest tier at
@@ -4203,6 +4292,10 @@ class VideoPlayerVC: UIViewController, UIActionSheetDelegate, UIAlertViewDelegat
         }
 
         let already = DownloadManager.qualityLabel(for: video.id)
+        // A dubbed track is named in the section titles; a partial download on disk only counts
+        // as "this one" (it resumes) when it is in the same track.
+        let dub = StreamPick.playsOriginal(streams, audioKey: audioKey) ? nil : audioStreamForHLS()
+        let sameTrack = DownloadManager.audioKey(for: video.id) == (dub?.audioKey ?? "")
 
         // Two groups, ONE choice: video tiers, then audio-only. Audio is a different kind of
         // download, not a rung below 360p, so it gets its own heading.
@@ -4230,14 +4323,14 @@ class VideoPlayerVC: UIViewController, UIActionSheetDelegate, UIAlertViewDelegat
                 mode: .single,
                 initialSelection: [0]),
             DownloadOptionSection(
-                title: "Video",
-                rows: choices.map { downloadRow($0, downloaded: !alreadyAudio && $0.label == already) },
+                title: dub.map { "Video \u{2022} \($0.audioLabel) audio" } ?? "Video",
+                rows: choices.map { downloadRow($0, downloaded: sameTrack && !alreadyAudio && $0.label == already) },
                 mode: .exclusive,
                 initialSelection: pick.section == 0 ? [pick.row] : [])]
         if let a = audioChoice {
             sections.append(DownloadOptionSection(
-                title: "Audio",
-                rows: [downloadRow(a, downloaded: alreadyAudio)],
+                title: dub.map { "Audio \u{2022} \($0.audioLabel)" } ?? "Audio",
+                rows: [downloadRow(a, downloaded: sameTrack && alreadyAudio)],
                 mode: .exclusive,
                 initialSelection: pick.section == 1 ? [0] : []))
         }
@@ -4428,6 +4521,7 @@ class VideoPlayerVC: UIViewController, UIActionSheetDelegate, UIAlertViewDelegat
         // After load(), which clears the field when the video changed — the singleton's
         // reconnect watchdog re-resolves the stream and needs to know the tier it is on.
         sp.activeItag = activeItag
+        sp.activeAudioKey = activeAudioKey
         refreshUpNextIfChanged()
         attachLayer()
         DebugLog.log("Player", "tryStream id=\(video.id) url=\(urlStr) maxTicks=\(maxTicks)")

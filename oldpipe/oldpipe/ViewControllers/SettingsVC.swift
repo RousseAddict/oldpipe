@@ -33,13 +33,14 @@ import UIKit
 class SettingsVC: UIViewController, UIGestureRecognizerDelegate, UIAlertViewDelegate, UIActionSheetDelegate {
 
     enum Page: Int {
-        case root, playback, captions, home, backup, storage, diagnostics
+        case root, playback, captions, language, home, backup, storage, diagnostics
 
         var title: String {
             switch self {
             case .root: return "Settings"
             case .playback: return "Playback"
             case .captions: return "Captions"
+            case .language: return "Language"
             case .home: return "Home"
             case .backup: return "Backup"
             case .storage: return "Storage"
@@ -56,6 +57,8 @@ class SettingsVC: UIViewController, UIGestureRecognizerDelegate, UIAlertViewDele
                 return "How videos play: which version is picked when a video opens, and what a double tap on the video does."
             case .captions:
                 return "How captions look, and when they turn on by themselves. The player's Captions menu can still change them for a single video."
+            case .language:
+                return "Some videos come dubbed into other languages. The player's Audio menu lists them; this page sets which one plays by itself."
             case .home:
                 return "What the Home screen shows."
             case .backup:
@@ -70,7 +73,7 @@ class SettingsVC: UIViewController, UIGestureRecognizerDelegate, UIAlertViewDele
 
     // The list, by group: each group is one rounded block of rows under a small grey label.
     private static let groups: [(label: String, pages: [Page])] = [
-        ("WATCHING", [.playback, .captions, .home]),
+        ("WATCHING", [.playback, .captions, .language, .home]),
         ("YOUR DATA", [.backup, .storage]),
         ("ADVANCED", [.diagnostics])
     ]
@@ -93,6 +96,7 @@ class SettingsVC: UIViewController, UIGestureRecognizerDelegate, UIAlertViewDele
     private var fpsBtn: UIButton?
     private var captionLangBtn: UIButton?
     private var captionSizeBtn: UIButton?
+    private var languageBtn: UIButton?
     private var seekStepBtn: UIButton?
     private var copyDebugBtn: UIButton?
     private var copyCrashBtn: UIButton?
@@ -198,6 +202,7 @@ class SettingsVC: UIViewController, UIGestureRecognizerDelegate, UIAlertViewDele
         case .root:        buildList(at: &y, width: contentW, pad: pad)
         case .playback:    buildPlayback(at: &y, width: contentW, pad: pad)
         case .captions:    buildCaptions(at: &y, width: contentW, pad: pad)
+        case .language:    buildLanguage(at: &y, screenWidth: w, width: contentW, pad: pad)
         case .home:        buildHome(at: &y, screenWidth: w, width: contentW, pad: pad)
         case .backup:      buildBackup(at: &y, width: contentW, pad: pad)
         case .storage:     buildStorage(at: &y, width: contentW, pad: pad)
@@ -230,6 +235,8 @@ class SettingsVC: UIViewController, UIGestureRecognizerDelegate, UIAlertViewDele
         case .captions:
             guard AppSettings.captionLanguage != "off" else { return "Off" }
             return AppSettings.captionLanguageLabel() + dot + AppSettings.captionSizeLabel()
+        case .language:
+            return AppSettings.languageLabel() + dot + (AppSettings.dubbedAudio ? "Dubbed" : "Original")
         case .home:
             return AppSettings.shortsOnHome ? "Shorts on" : "Shorts off"
         case .backup:
@@ -292,6 +299,19 @@ class SettingsVC: UIViewController, UIGestureRecognizerDelegate, UIAlertViewDele
             subtitle: "Size of the closed-caption text during playback. Auto scales it with the size of the video on screen.",
             title: "Caption Size: \(AppSettings.captionSizeLabel())",
             action: #selector(captionSizeTapped), at: &y, width: width, pad: pad)
+    }
+
+    private func buildLanguage(at y: inout CGFloat, screenWidth w: CGFloat, width: CGFloat, pad: CGFloat) {
+        languageBtn = addPreferenceRow(
+            subtitle: "Your language. With Dubbed Audio on, a video dubbed into it plays in it.",
+            title: "Language: \(AppSettings.languageLabel())",
+            action: #selector(languageTapped), at: &y, width: width, pad: pad)
+
+        addSwitchRow(subtitle: "Play a video in your language when it has a dubbed version, an automatic one if that is all there is. Otherwise it plays in its original language.",
+                     label: "Dubbed Audio",
+                     isOn: AppSettings.dubbedAudio,
+                     action: #selector(dubbedAudioSwitchChanged(_:)),
+                     at: &y, screenWidth: w, width: width, pad: pad)
     }
 
     private func buildHome(at y: inout CGFloat, screenWidth w: CGFloat, width: CGFloat, pad: CGFloat) {
@@ -482,9 +502,14 @@ class SettingsVC: UIViewController, UIGestureRecognizerDelegate, UIAlertViewDele
         AppSettings.shortsOnHome = sender.isOn
     }
 
+    @objc private func dubbedAudioSwitchChanged(_ sender: UISwitch) {
+        AppSettings.dubbedAudio = sender.isOn
+    }
+
     // Sheet tags are a space of their own here (VideoPlayerVC uses 1-7 for its own sheets):
     // 10 = playback quality, 11 = caption size, 12 = frame rate, 13 = caption language (13 was
-    // the download quality sheet before that setting was removed), 14 = double-tap seek.
+    // the download quality sheet before that setting was removed), 14 = double-tap seek,
+    // 15 = language.
     //
     // What each choice menu offers: the values stored, the rows that name them (index-aligned),
     // and the value in force, which gets the tick. The menu and its answer both read this, so
@@ -505,6 +530,9 @@ class SettingsVC: UIViewController, UIGestureRecognizerDelegate, UIAlertViewDele
         case 14:
             return (AppSettings.seekStepChoices, AppSettings.seekStepChoices.map { "\($0) seconds" },
                     AppSettings.seekStep)
+        case 15:
+            let codes = AppSettings.languageChoices
+            return (codes, codes.map { AppSettings.captionLanguageName($0) }, AppSettings.language)
         default:
             return nil
         }
@@ -547,6 +575,10 @@ class SettingsVC: UIViewController, UIGestureRecognizerDelegate, UIAlertViewDele
         showChoiceSheet(tag: 14, title: "Double-Tap Seek")
     }
 
+    @objc private func languageTapped() {
+        showChoiceSheet(tag: 15, title: "Language")
+    }
+
     // Every menu has the same shape: store the picked value, then retitle its button. Cancel
     // sits one past the end of the values, so its index, like any out-of-range one, changes
     // nothing.
@@ -569,6 +601,9 @@ class SettingsVC: UIViewController, UIGestureRecognizerDelegate, UIAlertViewDele
         case 14:
             AppSettings.seekStep = value
             seekStepBtn?.setTitle("Double-Tap Seek: \(AppSettings.seekStepLabel())", for: .normal)
+        case 15:
+            AppSettings.language = value
+            languageBtn?.setTitle("Language: \(AppSettings.languageLabel())", for: .normal)
         default:
             break
         }

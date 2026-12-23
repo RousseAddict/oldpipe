@@ -215,6 +215,38 @@ enum AppSettings {
         return captionLanguageName(captionLanguage)
     }
 
+    private static let languageKey = "app_language"
+    private static let dubbedAudioKey = "dubbed_audio"
+
+    // Settings > Language: a primary language code (Captions.primaryLanguage). With Dubbed Audio
+    // on, a video dubbed into it plays in it (StreamPick.audioForHLS). English by default, the
+    // language every request has always been made in.
+    static var language: String {
+        get { UserDefaults.standard.string(forKey: languageKey) ?? "en" }
+        set {
+            UserDefaults.standard.set(newValue, forKey: languageKey)
+            UserDefaults.standard.synchronize()
+        }
+    }
+
+    // What Settings > Language offers. Short on purpose: these are also the languages titles
+    // will come in, and each of those needs YouTube's dates and view counts readable in it.
+    static let languageChoices = ["en", "fr", "es", "pt", "de", "it"]
+
+    static func languageLabel() -> String {
+        return captionLanguageName(language)
+    }
+
+    // Off by default: every video keeps playing its original audio until this is turned on. A
+    // track picked in the player's Audio menu wins for that video either way.
+    static var dubbedAudio: Bool {
+        get { UserDefaults.standard.bool(forKey: dubbedAudioKey) }
+        set {
+            UserDefaults.standard.set(newValue, forKey: dubbedAudioKey)
+            UserDefaults.standard.synchronize()
+        }
+    }
+
     private static let debugLoggingKey = "debug_logging_enabled"
 
     // Off by default. When on, DebugLog.log(_:_:) records breadcrumbs through the playback

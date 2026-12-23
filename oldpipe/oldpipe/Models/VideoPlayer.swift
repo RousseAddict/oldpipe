@@ -84,6 +84,13 @@ class VideoPlayer {
     // video is loaded; deliberately kept across the reload a recovery drives.
     var activeItag: Int?
 
+    // The audio track playing (VideoStream.audioKey: "" = the original), for the same reason as
+    // activeItag: a recovery must come back in the same language, and a page reopened from the
+    // mini bar must show — and keep playing — the track in effect, whether it was picked in the
+    // Audio menu or by Settings > Language. nil = not known (a download, a live stream).
+    // Cleared when a *different* video is loaded.
+    var activeAudioKey: String?
+
     // The caption track the viewer turned on, here for the same reason as activeItag: tapping
     // Back destroys the player VC while playback carries on in the mini bar, so a selection
     // owned by the VC quietly switched itself off on the way back in. The parsed cues ride
@@ -390,6 +397,7 @@ class VideoPlayer {
         // chosen for.
         if !isSameVideo {
             activeItag = nil
+            activeAudioKey = nil
             activeCaptionKey = nil
             activeCaptionCues = []
         }
@@ -962,7 +970,7 @@ class VideoPlayer {
         // Re-resolve at the quality that was actually playing, not the Settings default:
         // reconnecting must be invisible to the viewer, and switching them back down (or up)
         // mid-video is exactly what they notice.
-        StreamResolver.resolve(video, preferredItag: activeItag) { [weak self] resolved in
+        StreamResolver.resolve(video, preferredItag: activeItag, audioKey: activeAudioKey) { [weak self] resolved in
             guard let self = self else { return }
             guard self.recovering, self.currentVideo?.id == video.id else {
                 self.recovering = false

@@ -231,7 +231,7 @@ final class OfflineDownloader {
         // download. One refresh attempt here too: a url minted minutes ago can already be stale.
         var parsed = heads(vURL: vURL, aURL: aURL, vEnd: vStream.indexEnd, aEnd: aStream.indexEnd,
                            key: key)
-        if parsed == nil, let r = refresh(video.id, vItag: vStream.itag, aItag: aStream.itag) {
+        if parsed == nil, let r = refresh(video.id, vItag: vStream.itag, audio: aStream) {
             vURL = r.v.url; aURL = r.a.url
             parsed = heads(vURL: vURL, aURL: aURL, vEnd: r.v.indexEnd, aEnd: r.a.indexEnd,
                            key: key)
@@ -341,7 +341,7 @@ final class OfflineDownloader {
                     return false
                 }
                 guard refreshesLeft > 0,
-                      let r = refresh(video.id, vItag: vStream.itag, aItag: aStream.itag) else {
+                      let r = refresh(video.id, vItag: vStream.itag, audio: aStream) else {
                     DebugLog.log("Offline", "id=\(video.id) FAILED — seg \(seg) unfetchable (\(why))")
                     setFailure(key, unfetchableText(failed))
                     return false
@@ -432,7 +432,7 @@ final class OfflineDownloader {
 
         var aURL = aStream.url
         var parsed = audioHead(aURL, end: aStream.indexEnd, key: key)
-        if parsed == nil, let a = refreshAudio(video.id, aItag: aStream.itag) {
+        if parsed == nil, let a = refreshAudio(video.id, audio: aStream) {
             aURL = a.url
             parsed = audioHead(aURL, end: a.indexEnd, key: key)
         }
@@ -528,7 +528,7 @@ final class OfflineDownloader {
                         setFailure(key, refusedText)
                         return false
                     }
-                    guard refreshesLeft > 0, let a = refreshAudio(video.id, aItag: aStream.itag) else {
+                    guard refreshesLeft > 0, let a = refreshAudio(video.id, audio: aStream) else {
                         DebugLog.log("Offline", "id=\(video.id) FAILED — audio seg \(seg) unfetchable (\(aTime.status))")
                         setFailure(key, unfetchableText(aTime))
                         return false
@@ -673,12 +673,12 @@ final class OfflineDownloader {
     }
 
     // Same contract as refresh(), for the single-stream case.
-    private static func refreshAudio(_ videoId: String, aItag: Int) -> VideoStream? {
+    private static func refreshAudio(_ videoId: String, audio: VideoStream) -> VideoStream? {
         let box = RefreshBox()
         let sem = AppSemaphore(value: 0)
         AppQueue.main.async {
             YoutubeAPI.getStreams(videoId: videoId) { streams, _, _, _, _ in
-                if let a = streams.first(where: { $0.itag == aItag && $0.indexEnd > 0 }) {
+                if let a = sameAudio(audio, in: streams) {
                     box.set((a, a))
                 }
                 sem.signal()
@@ -705,13 +705,13 @@ final class OfflineDownloader {
     //
     // Blocks the download queue on the (main-thread) innertube completion. Safe because this
     // never runs on main: start() always hops to `queue` first.
-    private static func refresh(_ videoId: String, vItag: Int, aItag: Int) -> (v: VideoStream, a: VideoStream)? {
+    private static func refresh(_ videoId: String, vItag: Int, audio: VideoStream) -> (v: VideoStream, a: VideoStream)? {
         let box = RefreshBox()
         let sem = AppSemaphore(value: 0)
         AppQueue.main.async {
             YoutubeAPI.getStreams(videoId: videoId) { streams, _, _, _, _ in
                 if let v = streams.first(where: { $0.itag == vItag && $0.indexEnd > 0 }),
-                   let a = streams.first(where: { $0.itag == aItag && $0.indexEnd > 0 }) {
+                   let a = sameAudio(audio, in: streams) {
                     box.set((v, a))
                 }
                 sem.signal()
@@ -721,6 +721,15 @@ final class OfflineDownloader {
         // the locked box rather than a captured var.
         guard sem.waitFor(seconds: 90) else { return nil }
         return box.get()
+    }
+
+    // The same audio format in a fresh answer: same itag AND same track. A dubbed video lists
+    // every itag once per language, so the itag alone would hand back whichever language came
+    // first — and splice it into a download half done in another.
+    private static func sameAudio(_ audio: VideoStream, in streams: [VideoStream]) -> VideoStream? {
+        return streams.first {
+            $0.itag == audio.itag && $0.indexEnd > 0 && $0.audioKey == audio.audioKey
+        }
     }
 
     private static func report(_ done: Int, _ total: Int, _ progress: @escaping (Float) -> Void) {

@@ -91,11 +91,26 @@ class DownloadManager {
         return ((entry["dl_audio"] as? NSNumber)?.boolValue) ?? false
     }
 
+    // The audio track a download holds (VideoStream.audioKey): "" = the original, which is also
+    // what every download made before tracks were offered reads as. Compared before a download
+    // resumes on top of what is on disk, since its segments are in that language.
+    static func audioKey(for videoId: String) -> String {
+        guard let entry = rawList().first(where: { ($0["id"] as? String) == videoId }) else { return "" }
+        return (entry["dl_track"] as? String) ?? ""
+    }
+
+    // The track's name for the video page ("French", "Spanish (auto)"), "" for the original.
+    static func audioLabel(for videoId: String) -> String {
+        guard let entry = rawList().first(where: { ($0["id"] as? String) == videoId }) else { return "" }
+        return (entry["dl_track_name"] as? String) ?? ""
+    }
+
     // `quality` nil = keep whatever the existing entry recorded. That is what lets register()
     // flip the complete flag at the end of a download without wiping the quality that
-    // startHLSDownload stored when it began.
+    // startHLSDownload stored when it began. The audio track rides with the quality: it is
+    // written when the quality is, and kept when it is not.
     private static func store(_ video: Video, complete: Bool, quality: String? = nil,
-                              audioOnly: Bool? = nil) {
+                              audioOnly: Bool? = nil, audio: VideoStream? = nil) {
         var list = rawList()
         let existing = list.first { ($0["id"] as? String) == video.id }
         list.removeAll { ($0["id"] as? String) == video.id }
@@ -110,6 +125,14 @@ class DownloadManager {
             dict["dl_audio"] = a
         } else if let a = existing?["dl_audio"] {
             dict["dl_audio"] = a
+        }
+        if quality != nil {
+            let original = audio?.audioKey.isEmpty ?? true
+            dict["dl_track"] = audio?.audioKey ?? ""
+            dict["dl_track_name"] = original ? "" : (audio?.audioLabel ?? "")
+        } else {
+            if let t = existing?["dl_track"] { dict["dl_track"] = t }
+            if let n = existing?["dl_track_name"] { dict["dl_track_name"] = n }
         }
         list.insert(dict, at: 0)
         UserDefaults.standard.set(list, forKey: defaultsKey)
@@ -193,6 +216,7 @@ class DownloadManager {
         let video: Video
         let quality: String          // "720p", "360p", "Audio only"
         let kind: JobKind
+        let audioKey: String         // VideoStream.audioKey: found again in a fresh answer
         var captionKeys: [String]    // CaptionTrack.key: tracks are found again in a fresh answer
         var state: JobState
         var note = ""                // why it failed, for the row and the video page
@@ -202,8 +226,9 @@ class DownloadManager {
         // the first run; dropped on a failure so a retry asks for fresh ones.
         var handover: (stream: VideoStream, audio: VideoStream?, captions: [CaptionTrack])?
 
-        init(video: Video, quality: String, kind: JobKind, captionKeys: [String], state: JobState) {
-            self.video = video; self.quality = quality; self.kind = kind
+        init(video: Video, quality: String, kind: JobKind, audioKey: String, captionKeys: [String],
+             state: JobState) {
+            self.video = video; self.quality = quality; self.kind = kind; self.audioKey = audioKey
             self.captionKeys = captionKeys; self.state = state
         }
     }
@@ -305,9 +330,13 @@ class DownloadManager {
         // into the files it may yet touch.
         if runningId == id && job(id) == nil { return }
         let kind: JobKind = choice.isAudioOnly ? .audio : (choice.isProgressive ? .progressive : .hls)
+        // The track it is in: the audio-only stream itself, or the one an HLS tier muxes; the
+        // muxed 360p is always the original.
+        let track = choice.isAudioOnly ? choice.stream : audio
+        let trackKey = track?.audioKey ?? ""
         if let j = job(id) {
             if j.state == .queued || j.state == .running { return }
-            if j.quality == choice.label && j.kind == kind {
+            if j.quality == choice.label && j.kind == kind && j.audioKey == trackKey {
                 j.handover = (choice.stream, audio, captions)
                 j.captionKeys = captions.map { $0.key }
                 resume(id)
@@ -318,19 +347,21 @@ class DownloadManager {
 
         let onDisk = self.kind(for: id)
         let same = qualityLabel(for: id) == choice.label && isAudioOnly(id) == (kind == .audio)
+            && audioKey(for: id) == trackKey
             && !(kind == .progressive && onDisk == .hls) && !(kind != .progressive && onDisk == .progressive)
         if !same {
             removeFiles(id)
         }
-        store(video, complete: false, quality: choice.label, audioOnly: kind == .audio)
+        store(video, complete: false, quality: choice.label, audioOnly: kind == .audio, audio: track)
 
-        let j = Job(video: video, quality: choice.label, kind: kind,
+        let j = Job(video: video, quality: choice.label, kind: kind, audioKey: trackKey,
                     captionKeys: captions.map { $0.key }, state: .queued)
         j.handover = (choice.stream, audio, captions)
         jobs.append(j)
         saveJobs()
         askNotificationPermissionOnce()
         DebugLog.log("Downloads", "queued id=\(id) \(choice.label) \(kind.rawValue)"
+            + (trackKey.isEmpty ? "" : " audio=\(trackKey)")
             + (same && onDisk != .none ? " (resuming what is on disk)" : "")
             + (runningId == nil ? "" : " — waits for \(runningId ?? "")"))
         pump()
@@ -376,7 +407,8 @@ class DownloadManager {
                   .flatMap({ Video.from(dict: $0) }) else { return }
         let kind: JobKind = isAudioOnly(videoId) ? .audio
                           : (self.kind(for: videoId) == .progressive ? .progressive : .hls)
-        jobs.append(Job(video: video, quality: quality, kind: kind, captionKeys: [], state: .queued))
+        jobs.append(Job(video: video, quality: quality, kind: kind, audioKey: audioKey(for: videoId),
+                        captionKeys: [], state: .queued))
         saveJobs()
         DebugLog.log("Downloads", "retrying partial id=\(videoId) \(quality) \(kind.rawValue) (no job before)")
         pump()
@@ -463,7 +495,8 @@ class DownloadManager {
         YoutubeAPI.getStreams(videoId: id) { streams, _, _, failure, captions in
             // Paused or deleted while the links were being asked for.
             guard j.stopping == .none else { finish(j, ok: false); return }
-            guard let pick = DownloadChoice.find(j.quality, kind: j.kind, in: streams) else {
+            guard let pick = DownloadChoice.find(j.quality, kind: j.kind, audioKey: j.audioKey,
+                                                 in: streams) else {
                 let why = !streams.isEmpty ? "\(j.quality) is no longer offered"
                         : (failure.isEmpty ? OfflineDownloader.connectionText : failure)
                 finish(j, ok: false, note: why)
@@ -610,6 +643,7 @@ class DownloadManager {
             var state = (d["state"] as? String).flatMap({ JobState(rawValue: $0) }) ?? .queued
             if state == .running { state = .queued }   // the app ended mid-download: back in line
             let j = Job(video: video, quality: quality, kind: kind,
+                        audioKey: (d["audio"] as? String) ?? "",
                         captionKeys: (d["captions"] as? [String]) ?? [], state: state)
             j.note = (d["note"] as? String) ?? ""
             j.progress = (d["progress"] as? NSNumber)?.floatValue ?? 0
@@ -620,7 +654,7 @@ class DownloadManager {
     private static func saveJobs() {
         let raw: [[String: Any]] = jobs.map { j in
             ["video": j.video.toDict(), "quality": j.quality, "kind": j.kind.rawValue,
-             "captions": j.captionKeys, "state": j.state.rawValue, "note": j.note,
+             "audio": j.audioKey, "captions": j.captionKeys, "state": j.state.rawValue, "note": j.note,
              "progress": NSNumber(value: j.progress)]
         }
         UserDefaults.standard.set(raw, forKey: jobsKey)
@@ -868,14 +902,16 @@ struct DownloadChoice {
     // Every video tier, ascending. The progressive stream comes first because it is the
     // cheapest and the only one that lands as a plain .mp4; the HLS tiers follow in StreamTiers
     // order. Empty = nothing downloadable (an adaptive-only answer with no audio to mux against).
-    static func videoChoices(_ streams: [VideoStream]) -> [DownloadChoice] {
+    // `audioKey` as in StreamPick: with audio other than the original, 360p is the adaptive
+    // tier muxed with it, since the progressive file only has the original.
+    static func videoChoices(_ streams: [VideoStream], audioKey: String? = nil) -> [DownloadChoice] {
         var out: [DownloadChoice] = []
-        if let p = StreamPick.preferred(streams) {
+        if let p = StreamPick.preferred(streams, audioKey: audioKey) {
             out.append(DownloadChoice(label: StreamPick.label(p), stream: p, isProgressive: true,
                                       isAudioOnly: false, estimatedBytes: p.contentLength))
         }
-        if let audio = StreamPick.audioForHLS(streams) {
-            for s in StreamPick.hlsOptions(streams) {
+        if let audio = StreamPick.audioForHLS(streams, audioKey: audioKey) {
+            for s in StreamPick.hlsOptions(streams, audioKey: audioKey) {
                 // A transmuxed TS carries the video + audio payload plus MPEG-TS framing
                 // (188-byte packets, PES headers, PAT/PMT) — about 5% over the DASH pair.
                 let raw = s.contentLength + audio.contentLength
@@ -887,29 +923,34 @@ struct DownloadChoice {
         return out
     }
 
-    // The audio-only choice, when the video publishes a transmuxable audio track.
-    static func audioChoice(_ streams: [VideoStream]) -> DownloadChoice? {
-        guard let audio = StreamPick.audioForHLS(streams) else { return nil }
+    // The audio-only choice, when the video publishes a transmuxable audio track: the track
+    // that would play (StreamPick.audioForHLS).
+    static func audioChoice(_ streams: [VideoStream], audioKey: String? = nil) -> DownloadChoice? {
+        guard let audio = StreamPick.audioForHLS(streams, audioKey: audioKey) else { return nil }
         let est = audio.contentLength > 0 ? Int64(Double(audio.contentLength) * 1.05) : 0
         return DownloadChoice(label: "Audio only", stream: audio, isProgressive: false,
                               isAudioOnly: true, estimatedBytes: est)
     }
 
     // The tier a queued download was asked for, in a fresh answer: its stream, and for an HLS
-    // tier the audio track it muxes against. nil = this answer no longer offers it.
-    static func find(_ label: String, kind: DownloadManager.JobKind,
+    // tier the audio track it muxes against. nil = this answer no longer offers it. The track
+    // must be the very one asked for ("" = the original): segments already on disk are in that
+    // language, and neither Settings nor a missing dub may switch it halfway.
+    static func find(_ label: String, kind: DownloadManager.JobKind, audioKey: String,
                      in streams: [VideoStream]) -> (stream: VideoStream, audio: VideoStream?)? {
         switch kind {
         case .audio:
-            guard let a = audioChoice(streams) else { return nil }
-            return (a.stream, nil)
+            guard let a = StreamPick.audioTrack(streams, key: audioKey) else { return nil }
+            return (a, nil)
         case .progressive:
-            guard let c = videoChoices(streams).first(where: { $0.isProgressive && $0.label == label })
+            guard audioKey.isEmpty,
+                  let c = videoChoices(streams, audioKey: "").first(where: { $0.isProgressive && $0.label == label })
             else { return nil }
             return (c.stream, nil)
         case .hls:
-            guard let audio = StreamPick.audioForHLS(streams),
-                  let c = videoChoices(streams).first(where: { !$0.isProgressive && $0.label == label })
+            guard let audio = StreamPick.audioTrack(streams, key: audioKey),
+                  let c = videoChoices(streams, audioKey: audioKey)
+                      .first(where: { !$0.isProgressive && $0.label == label })
             else { return nil }
             return (c.stream, audio)
         }

@@ -150,11 +150,56 @@ struct VideoStream {
     // Frames per second (`fps` in the player response), 0 for audio and when absent. Read by
     // the player stats, which estimate the frames shown from it.
     var fps: Int = 0
+    // Audio formats only: which of the video's audio tracks this is. A video dubbed into other
+    // languages lists every audio format once per track (a MrBeast video: 21 languages), and
+    // each url says which (`xtags=acont=dubbed:lang=fr`). Video formats, the muxed 360p and the
+    // audio of a video with one track keep the defaults: the original audio, language unknown.
+    var audioTrackId = ""                  // YouTube's id: "fr.3", "en.4"; "" with one track
+    var audioLang = ""                     // "fr", "pt-BR"
+    var audioKind = AudioKind.original
+    var audioName = ""                     // YouTube's label: "French", "English original"
 
     // Progressive = one file carrying BOTH video and audio (`formats[]`, itag 18/22): directly
     // playable by AVPlayer, and the only kind a download or a Chromecast can use. Adaptive
     // formats are video-only or audio-only and must go through the HLS transmux pipeline.
     var isProgressive: Bool { return indexEnd < 0 }
+
+    // What a picked audio track is remembered by: on the player singleton across a page
+    // reopen, and in a queued download that must resume in the same language. The original is
+    // "" whatever its id, so a download made before tracks existed, and the one track of most
+    // videos, both read as the original.
+    var audioKey: String {
+        guard audioKind != .original else { return "" }
+        return audioTrackId.isEmpty ? audioLang + "|" + audioKind.rawValue : audioTrackId
+    }
+
+    // The track as the Audio menu and the download picker name it, in English like the rest of
+    // the UI: "English (original)", "French", "French (auto)". YouTube's own label is the
+    // fallback for a language code NSLocale cannot name.
+    var audioLabel: String {
+        let code = audioLang
+        let named = code.isEmpty ? nil
+            : NSLocale(localeIdentifier: "en").displayName(forKey: .identifier, value: code)
+        let base = named ?? (audioName.isEmpty ? (code.isEmpty ? "Audio" : code) : audioName)
+        switch audioKind {
+        case .original:    return base + " (original)"
+        case .dubbed:      return base
+        case .dubbedAuto:  return base + " (auto)"
+        case .descriptive: return base + " (audio description)"
+        case .secondary:   return base + " (other)"
+        }
+    }
+}
+
+// What an audio track is, from the `acont` tag in its url. `dubbed-auto` is YouTube's machine
+// dubbing; `descriptive` narrates the picture for blind viewers and is never picked by itself;
+// any value not known here lands on `secondary`, which is offered but never picked by itself.
+enum AudioKind: String {
+    case original
+    case dubbed
+    case dubbedAuto = "dubbed-auto"
+    case descriptive
+    case secondary
 }
 
 // A time as YouTube writes it: "4:05", and "1:02:30" once there are hours — never "62:30".
