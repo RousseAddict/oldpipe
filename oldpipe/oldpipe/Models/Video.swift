@@ -63,16 +63,18 @@ struct Video {
 
     // MARK: - Relative published-time helpers
 
-    // Convert a YouTube relative "published" string ("3 days ago", "Streamed 2 hours ago")
-    // into an absolute epoch (anchored to now, at call time). Returns 0 for an unknown /
-    // non-relative string (e.g. an absolute "2024-01-15" date, which needs no refresh).
+    // Convert a YouTube relative "published" string ("3 days ago", "Streamed 2 hours ago",
+    // "il y a 3 jours" — the language of Settings > Language, see YTLanguage) into an absolute
+    // epoch (anchored to now, at call time). Returns 0 for an unknown / non-relative string
+    // (e.g. an absolute "2024-01-15" date, which needs no refresh).
     static func timestamp(fromRelative text: String) -> Double {
-        let age = ageSeconds(text)
+        let age = YTLanguage.age(of: text, in: YTLanguage.current)
         guard age.isFinite else { return 0 }
         return Date().timeIntervalSince1970 - age
     }
 
-    // Approximate age in seconds of a relative string; .infinity if not parseable.
+    // Approximate age in seconds of a relative string in English; .infinity if not parseable.
+    // The other languages go through YTLanguage.age, which falls back to this.
     static func ageSeconds(_ text: String) -> Double {
         let lower = text.lowercased()
         if lower.isEmpty { return .infinity }
@@ -116,19 +118,10 @@ struct Video {
         "s": 1, "sec": 1, "secs": 1
     ]
 
-    // Build a fresh relative string ("3 days ago") from an absolute epoch.
+    // Build a fresh relative string ("3 days ago", "il y a 3 jours") from an absolute epoch, in
+    // Settings > Language like the lists it sits in.
     static func relativeString(from ts: Double) -> String {
-        let age = Date().timeIntervalSince1970 - ts
-        if age < 60 { return "just now" }
-        let table: [(Double, String)] = [
-            (31_536_000, "year"), (2_592_000, "month"), (604_800, "week"),
-            (86_400, "day"), (3_600, "hour"), (60, "minute")
-        ]
-        for (unit, name) in table where age >= unit {
-            let n = Int(age / unit)
-            return "\(n) \(name)\(n == 1 ? "" : "s") ago"
-        }
-        return "just now"
+        return YTLanguage.relative(from: ts, in: YTLanguage.current)
     }
 }
 

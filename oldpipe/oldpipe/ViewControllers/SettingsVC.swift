@@ -58,7 +58,7 @@ class SettingsVC: UIViewController, UIGestureRecognizerDelegate, UIAlertViewDele
             case .captions:
                 return "How captions look, and when they turn on by themselves. The player's Captions menu can still change them for a single video."
             case .language:
-                return "Some videos come dubbed into other languages. The player's Audio menu lists them; this page sets which one plays by itself."
+                return "Search, channels and suggestions come in your language: titles where the creator translated them, view counts and dates always. Dubbed videos can play in it too."
             case .home:
                 return "What the Home screen shows."
             case .backup:
@@ -303,7 +303,7 @@ class SettingsVC: UIViewController, UIGestureRecognizerDelegate, UIAlertViewDele
 
     private func buildLanguage(at y: inout CGFloat, screenWidth w: CGFloat, width: CGFloat, pad: CGFloat) {
         languageBtn = addPreferenceRow(
-            subtitle: "Your language. With Dubbed Audio on, a video dubbed into it plays in it.",
+            subtitle: "Titles, view counts and dates in this language when YouTube has them. With Dubbed Audio on, a video dubbed into it plays in it.",
             title: "Language: \(AppSettings.languageLabel())",
             action: #selector(languageTapped), at: &y, width: width, pad: pad)
 
@@ -602,8 +602,10 @@ class SettingsVC: UIViewController, UIGestureRecognizerDelegate, UIAlertViewDele
             AppSettings.seekStep = value
             seekStepBtn?.setTitle("Double-Tap Seek: \(AppSettings.seekStepLabel())", for: .normal)
         case 15:
+            let changed = value != AppSettings.language
             AppSettings.language = value
             languageBtn?.setTitle("Language: \(AppSettings.languageLabel())", for: .normal)
+            if changed { HomeVC.languageChanged() }
         default:
             break
         }

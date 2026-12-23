@@ -218,9 +218,10 @@ enum AppSettings {
     private static let languageKey = "app_language"
     private static let dubbedAudioKey = "dubbed_audio"
 
-    // Settings > Language: a primary language code (Captions.primaryLanguage). With Dubbed Audio
-    // on, a video dubbed into it plays in it (StreamPick.audioForHLS). English by default, the
-    // language every request has always been made in.
+    // Settings > Language: a primary language code (Captions.primaryLanguage). Search, channel
+    // pages and suggestions are asked for in it (YoutubeAPI.webClient), so their titles, counts
+    // and dates come in it; with Dubbed Audio on, a video dubbed into it plays in it
+    // (StreamPick.audioForHLS). English by default, the language every request was made in before.
     static var language: String {
         get { UserDefaults.standard.string(forKey: languageKey) ?? "en" }
         set {
@@ -229,8 +230,8 @@ enum AppSettings {
         }
     }
 
-    // What Settings > Language offers. Short on purpose: these are also the languages titles
-    // will come in, and each of those needs YouTube's dates and view counts readable in it.
+    // What Settings > Language offers. Short on purpose: titles come in these languages, and
+    // each needs YouTube's dates and view counts readable in it (YTLanguage's tables).
     static let languageChoices = ["en", "fr", "es", "pt", "de", "it"]
 
     static func languageLabel() -> String {

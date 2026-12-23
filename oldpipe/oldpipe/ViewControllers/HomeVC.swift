@@ -105,6 +105,12 @@ class HomeVC: UIViewController, UITableViewDataSource, UITableViewDelegate {
         feedCache.retainOnly(Set(SubscriptionManager.all().map { $0.id }))
     }
 
+    // Settings > Language changed: the cached feed keeps showing (in the old language) and every
+    // channel is fetched again, in the new one, the next time a feed appears.
+    static func languageChanged() {
+        feedCache.markAllStale()
+    }
+
     init(groupId: String? = nil) {
         self.groupId = groupId
         super.init(nibName: nil, bundle: nil)
@@ -828,7 +834,15 @@ class HomeVC: UIViewController, UITableViewDataSource, UITableViewDelegate {
         }
         // Newest first, by the absolute publish time worked out when each channel was fetched
         // (0 = unknown, sorts last). Sorting on the "3 days ago" text itself parsed both strings
-        // on every comparison, and compared texts captured at different times.
+        // on every comparison, and compared texts captured at different times. Where the Shorts
+        // feed has already read a channel's Atom feed, its exact dates win: they cover the
+        // channel's regular videos too, and "3 days ago" is only to the day.
+        let exact = HomeVC.feedCache.allShortsDates()
+        if !exact.isEmpty {
+            for i in 0..<merged.count {
+                if let ts = exact[merged[i].id] { merged[i].publishedTimestamp = ts }
+            }
+        }
         merged.sort { $0.publishedTimestamp > $1.publishedTimestamp }
         videos = merged
         if merged.isEmpty && subs.isEmpty {
@@ -1058,6 +1072,16 @@ private final class FeedCache: NSObject {
     // A failed fetch keeps whatever was cached for the channel and leaves it stale.
     func recordFailure(in kind: Kind, for channelId: String) {
         update(kind) { $0.failedAt[channelId] = Date().timeIntervalSince1970 }
+    }
+
+    // Every channel due for a fetch, its cached list kept on screen until the new one lands
+    // (HomeVC.languageChanged).
+    func markAllStale() {
+        videos.fetchedAt = [:]
+        videos.failedAt = [:]
+        shorts.fetchedAt = [:]
+        shorts.failedAt = [:]
+        setNeedsSave()
     }
 
     func storeShortsDates(_ dates: [String: Double], for channelId: String) {

@@ -25,13 +25,20 @@ class YoutubeAPI {
 
     private static let baseURL = "https://www.youtube.com/youtubei/v1"
 
-    // WEB client — used for search. Direct browser-style request.
-    private static let webClient: [String: Any] = [
-        "clientName": "WEB",
-        "clientVersion": "2.20240304.00.00",
-        "hl": "en",
-        "gl": "US"
-    ]
+    // WEB client — search, channel pages, playlists, a video's suggestions and comments. Direct
+    // browser-style request, in Settings > Language: asked in French, YouTube gives the titles a
+    // creator (or YouTube itself) translated, and writes every count and date in French — which
+    // the parsers read by position and through YTLanguage, never by English words. The player
+    // requests stay in English (PlayerClient.context): asked in French, ANDROID marks the French
+    // dub as the default audio track.
+    private static var webClient: [String: Any] {
+        return [
+            "clientName": "WEB",
+            "clientVersion": "2.20240304.00.00",
+            "hl": YTLanguage.current,
+            "gl": "US"
+        ]
+    }
     private static let webUserAgent =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"
 
@@ -817,7 +824,9 @@ class YoutubeAPI {
 
     // A channel in the search results. Its two counts are muddled since handles arrived:
     // subscriberCountText holds the "@handle" and videoCountText the "21.5M subscribers"
-    // (probed 2026-12), so the count shown is whichever of the two mentions subscribers.
+    // (probed 2026-12, in all six languages of Settings > Language). So the subscriber count is
+    // subscriberCountText unless that is the handle, in which case it is videoCountText — told
+    // apart by the "@", since the word for subscribers is "abonnés" or "iscritti" by language.
     // The avatar URL comes protocol-relative ("//yt3.ggpht.com/...").
     private static func channelFromRenderer(_ cr: [String: Any]) -> Channel? {
         guard let id = str(cr["channelId"]), !id.isEmpty else { return nil }
@@ -826,15 +835,13 @@ class YoutubeAPI {
         var avatar = str(arr(dict(cr["thumbnail"])?["thumbnails"])?.last?["url"]) ?? ""
         if avatar.hasPrefix("//") { avatar = "https:" + avatar }
         var channel = Channel(id: id, name: name, thumbnailURL: avatar)
-        for key in ["videoCountText", "subscriberCountText"] {
+        func text(_ key: String) -> String {
             let field = dict(cr[key])
-            let text = str(field?["simpleText"])
+            return str(field?["simpleText"])
                 ?? (arr(field?["runs"])?.compactMap { str($0["text"]) }.joined() ?? "")
-            if text.lowercased().contains("subscriber") {
-                channel.subscriberText = text
-                break
-            }
         }
+        let subscribers = text("subscriberCountText")
+        channel.subscriberText = subscribers.hasPrefix("@") ? text("videoCountText") : subscribers
         return channel
     }
 
@@ -885,15 +892,6 @@ class YoutubeAPI {
                      isLive: liveBadge || liveOverlay)
     }
 
-    // "209M", "2.5B", "938K", "512": a count with no word after it. Digits with an optional
-    // decimal point or comma, then at most a K/M/B.
-    private static func isBareCount(_ t: String) -> Bool {
-        var body = Substring(t)
-        if let last = body.last, "KMB".contains(last) { body = body.dropLast() }
-        guard let first = body.first, first.isNumber else { return false }
-        return body.allSatisfy { $0.isNumber || $0 == "." || $0 == "," }
-    }
-
     // Build a Video from a lockupViewModel (the format channel/browse pages now use
     // instead of videoRenderer). Only handles video lockups (skips playlist/channel).
     private static func videoFromLockup(_ lm: [String: Any], fallbackChannelId: String, fallbackChannelName: String) -> Video? {
@@ -903,35 +901,49 @@ class YoutubeAPI {
         let meta = dict(dict(lm["metadata"])?["lockupMetadataViewModel"])
         let title = str(dict(meta?["title"])?["content"]) ?? ""
 
-        // metadataRows: row 0 is the channel name; a later row is [views, published-date].
-        // Any part that's neither a view-count nor a relative date is taken as the channel.
-        // The related list writes its count bare ("209M", next to "17y ago"): past the first
-        // row, a bare count is the views too, and gets the word the other lists show.
-        var views = ""
-        var published = ""
+        // metadataRows, read by position because their words are in Settings > Language
+        // ("67 M de vues", "il y a 6 jours"): the channel row, then the counts row — [views, date],
+        // or [viewers] for a stream on air. A channel's own page leaves the channel row out
+        // unless the video is a collaboration ("Veritasium and 2swap"); the suggestions list
+        // ends with an empty row. Probed 2026-12-23 in all six languages.
+        let rows: [[String]] = (arr(dict(dict(meta?["metadata"])?["contentMetadataViewModel"])?["metadataRows"]) ?? [])
+            .map { row in (arr(row["metadataParts"]) ?? []).compactMap { str(dict($0["text"])?["content"]) }
+                .filter { !$0.isEmpty } }
+            .filter { !$0.isEmpty }
         var channel = ""
-        if let rows = arr(dict(dict(meta?["metadata"])?["contentMetadataViewModel"])?["metadataRows"]) {
-            for (rowIndex, row) in rows.enumerated() {
-                if let parts = arr(row["metadataParts"]) {
-                    for part in parts {
-                        guard let t = str(dict(part["text"])?["content"]), !t.isEmpty else { continue }
-                        if t.contains("view") || t.contains("watching") {
-                            if views.isEmpty { views = t }   // "watching": a stream on air
-                        } else if rowIndex > 0, isBareCount(t) {
-                            if views.isEmpty { views = t + " views" }
-                        } else if t.contains("ago") || t.contains("Streamed") {
-                            if published.isEmpty { published = t }
-                        } else if channel.isEmpty {
-                            channel = t
-                        }
-                    }
-                }
+        var counts: [String] = []
+        if rows.count >= 2 {
+            channel = rows[0][0]
+            counts = rows[1]
+        } else if let only = rows.first {
+            // Alone, it is the counts row on a channel's page, and the channel elsewhere unless
+            // it carries a number.
+            if fallbackChannelName.isEmpty && !only[0].contains(where: { $0.isNumber }) {
+                channel = only[0]
+            } else {
+                counts = only
             }
         }
 
         var duration = ""
         findDurationBadge(lm["contentImage"], into: &duration)
         let live = hasLiveBadge(lm["contentImage"])
+
+        // A counts row with only a date (a hidden view count) is told by the date reading as one
+        // — and a bare count never is one, though "83 M" reads as 83 months in French.
+        // The suggestions list writes its count bare ("209M", "83 M"); it gets the word the other
+        // lists write after it.
+        var views = ""
+        var published = ""
+        if let first = counts.first {
+            if counts.count == 1, !live, !YTLanguage.isBareCount(first),
+               Video.timestamp(fromRelative: first) > 0 {
+                published = first
+            } else {
+                views = YTLanguage.viewsLabel(first, in: YTLanguage.current)
+            }
+        }
+        if counts.count >= 2 { published = counts[1] }
 
         // Prefer the page fallback (e.g. on a channel page every video shares one channel);
         // otherwise use the channel parsed from the lockup (the related-videos case).
@@ -980,7 +992,10 @@ class YoutubeAPI {
 
         let overlay = dict(sm["overlayMetadata"])
         let title = str(dict(overlay?["primaryText"])?["content"]) ?? ""
-        let views = str(dict(overlay?["secondaryText"])?["content"]) ?? ""
+        // The views moved from secondaryText to a secondRow of parts (seen 2026-12-23).
+        let views = str(dict(overlay?["secondaryText"])?["content"])
+            ?? str(dict(arr(dict(overlay?["secondRow"])?["metadataParts"])?.first?["text"])?["content"])
+            ?? ""
 
         let thumbURL = "https://i.ytimg.com/vi/\(videoId)/mqdefault.jpg"
         return Video(id: videoId, title: title, channelName: fallbackChannelName, channelId: fallbackChannelId,
@@ -1013,13 +1028,13 @@ class YoutubeAPI {
         }
     }
 
-    // Find the first thumbnailBadgeViewModel.text that looks like an item count ("8 videos").
-    // Sibling of findDurationBadge, which matches on ":" instead and so never collides.
+    // Find the first thumbnailBadgeViewModel.text that looks like an item count ("8 videos",
+    // "8 vidéos", "8 Videos"): a number that is not a duration — findDurationBadge's ":".
     private static func findCountBadge(_ obj: Any?, into out: inout String) {
         if !out.isEmpty { return }
         if let d = obj as? [String: Any] {
             if let badge = dict(d["thumbnailBadgeViewModel"]),
-               let t = str(badge["text"]), t.contains("video") {
+               let t = str(badge["text"]), t.contains(where: { $0.isNumber }), !t.contains(":") {
                 out = t; return
             }
             for (_, v) in d { findCountBadge(v, into: &out); if !out.isEmpty { return } }
